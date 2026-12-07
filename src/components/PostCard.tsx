@@ -1,0 +1,759 @@
+import { useEffect, useState } from 'react';
+import {
+  Heart,
+  MessageCircle,
+  Repeat2,
+  Bookmark,
+  Share2,
+  MoreHorizontal,
+  MapPin,
+  Music2,
+  Play,
+  Pause,
+  Send,
+  Trash2,
+  Pencil,
+  Flag,
+  EyeOff,
+  Languages,
+  ChevronLeft,
+  ChevronRight,
+  Download,
+  X,
+} from 'lucide-react';
+import {
+  doc,
+  setDoc,
+  deleteDoc,
+  updateDoc,
+  addDoc,
+  getDoc,
+  collection,
+  onSnapshot,
+  query,
+  limit,
+  serverTimestamp,
+  increment,
+  arrayUnion,
+} from 'firebase/firestore';
+import { db, formatRelativeTime, handleFirestoreError, isSafeUrl, OperationType } from '../lib/firebase';
+import { callNexoraGimini } from '../lib/api';
+import { useNexora } from '../context/NexoraContext';
+import { Avatar, VerifiedBadge } from './Avatar';
+import type { CommentDoc, PostDoc } from '../types';
+
+interface PostCardProps {
+  post: PostDoc;
+  onOpenProfile: (uid: string) => void;
+  onShareToMessage?: (post: PostDoc) => void;
+}
+
+export function PostCard({ post, onOpenProfile, onShareToMessage }: PostCardProps) {
+  const {
+    user,
+    myProfile,
+    profilesMap,
+    onlineUids,
+    bookmarks,
+    playingTrack,
+    isTrackPlaying,
+    playTrackPreview,
+    createNotification,
+    showToast,
+  } = useNexora();
+
+  const myUid = user?.uid || '';
+  const author = profilesMap[post.authorUid];
+  const isOwner = myUid === post.authorUid;
+  const bookmarkId = `${myUid}__${post.id}`;
+  const isSaved = bookmarks.some((b) => b.id === bookmarkId);
+
+  const [liked, setLiked] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [editing, setEditing] = useState(false);
+  const [editCaption, setEditCaption] = useState(post.caption);
+  const [commentsOpen, setCommentsOpen] = useState(false);
+  const [comments, setComments] = useState<CommentDoc[]>([]);
+  const [commentText, setCommentText] = useState('');
+  const [replyTo, setReplyTo] = useState<CommentDoc | null>(null);
+  const [mediaIdx, setMediaIdx] = useState(0);
+  const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
+  const [translated, setTranslated] = useState<string | null>(null);
+  const [translating, setTranslating] = useState(false);
+  const [reportOpen, setReportOpen] = useState(false);
+  const [reportReason, setReportReason] = useState('');
+
+  useEffect(() => {
+    if (!myUid) return;
+    getDoc(doc(db, 'posts', post.id, 'likes', myUid))
+      .then((snap) => setLiked(snap.exists()))
+      .catch(() => {});
+  }, [myUid, post.id]);
+
+  useEffect(() => {
+    if (!commentsOpen) return;
+    const q = query(collection(db, 'posts', post.id, 'comments'), limit(80));
+    const unsub = onSnapshot(
+      q,
+      (snap) => {
+        const list = snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<CommentDoc, 'id'>) }));
+        list.sort((a, b) => {
+          const am = (a.createdAt as { toMillis?: () => number } | undefined)?.toMillis?.() || 0;
+          const bm = (b.createdAt as { toMillis?: () => number } | undefined)?.toMillis?.() || 0;
+          return am - bm;
+        });
+        setComments(list);
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, `posts/${post.id}/comments`)
+    );
+    return unsub;
+  }, [commentsOpen, post.id]);
+
+  const toggleLike = async () => {
+    if (!myUid) return;
+    const likeRef = doc(db, 'posts', post.id, 'likes', myUid);
+    const postRef = doc(db, 'posts', post.id);
+    try {
+      if (liked) {
+        setLiked(false);
+        await deleteDoc(likeRef);
+        await updateDoc(postRef, { likesCount: increment(-1), updatedAt: serverTimestamp() });
+      } else {
+        setLiked(true);
+        await setDoc(likeRef, { uid: myUid, createdAt: serverTimestamp() });
+        await updateDoc(postRef, { likesCount: increment(1), updatedAt: serverTimestamp() });
+        if (!isOwner) {
+          await createNotification(
+            post.authorUid,
+            'like',
+            `${myProfile?.displayName || 'Someone'} liked your post`,
+            post.caption.slice(0, 100),
+            post.id
+          );
+        }
+      }
+    } catch (err) {
+      setLiked(!liked);
+      handleFirestoreError(err, OperationType.WRITE, `posts/${post.id}/likes/${myUid}`);
+    }
+  };
+
+  const toggleBookmark = async () => {
+    if (!myUid) return;
+    const bmRef = doc(db, 'bookmarks', bookmarkId);
+    const postRef = doc(db, 'posts', post.id);
+    try {
+      if (isSaved) {
+        await deleteDoc(bmRef);
+        if (post.savesCount > 0) {
+          await updateDoc(postRef, { savesCount: increment(-1), updatedAt: serverTimestamp() });
+        }
+        showToast('Removed from saved posts.', 'info');
+      } else {
+        await setDoc(bmRef, {
+          uid: myUid,
+          postId: post.id,
+          collectionName: 'Saved',
+          createdAt: serverTimestamp(),
+        });
+        await updateDoc(postRef, { savesCount: increment(1), updatedAt: serverTimestamp() });
+        showToast('Saved to your bookmarks.', 'success');
+      }
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, `bookmarks/${bookmarkId}`);
+    }
+  };
+
+  const handleRepost = async () => {
+    if (!myUid) return;
+    try {
+      await addDoc(collection(db, 'posts'), {
+        authorUid: myUid,
+        kind: post.kind,
+        caption: post.caption,
+        mediaUrls: post.mediaUrls || [],
+        filter: post.filter || 'none',
+        location: post.location || '',
+        hashtags: post.hashtags || [],
+        mentions: post.mentions || [],
+        musicTrack: post.musicTrack || null,
+        privacy: 'public',
+        isDraft: false,
+        repostOfId: post.id,
+        likesCount: 0,
+        commentsCount: 0,
+        repostsCount: 0,
+        savesCount: 0,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      await updateDoc(doc(db, 'posts', post.id), {
+        repostsCount: increment(1),
+        updatedAt: serverTimestamp(),
+      });
+      if (!isOwner) {
+        await createNotification(
+          post.authorUid,
+          'repost',
+          `${myProfile?.displayName || 'Someone'} reposted your post`,
+          post.caption.slice(0, 80),
+          post.id
+        );
+      }
+      showToast('Reposted to your feed.', 'success');
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, 'posts');
+    }
+  };
+
+  const handleAddComment = async () => {
+    if (!myUid) return;
+    const text = commentText.trim().slice(0, 1000);
+    if (!text) return;
+    try {
+      await addDoc(collection(db, 'posts', post.id, 'comments'), {
+        authorUid: myUid,
+        text,
+        ...(replyTo ? { parentCommentId: replyTo.id } : {}),
+        createdAt: serverTimestamp(),
+      });
+      await updateDoc(doc(db, 'posts', post.id), {
+        commentsCount: increment(1),
+        updatedAt: serverTimestamp(),
+      });
+      if (!isOwner) {
+        await createNotification(
+          post.authorUid,
+          'comment',
+          `${myProfile?.displayName || 'Someone'} commented on your post`,
+          text.slice(0, 100),
+          post.id
+        );
+      }
+      setCommentText('');
+      setReplyTo(null);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, `posts/${post.id}/comments`);
+    }
+  };
+
+  const handleSaveEdit = async () => {
+    const trimmed = editCaption.trim().slice(0, 2200);
+    try {
+      await updateDoc(doc(db, 'posts', post.id), {
+        caption: trimmed,
+        updatedAt: serverTimestamp(),
+      });
+      setEditing(false);
+      showToast('Post updated.', 'success');
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `posts/${post.id}`);
+    }
+  };
+
+  const handleDelete = async () => {
+    try {
+      await deleteDoc(doc(db, 'posts', post.id));
+      showToast('Post deleted.', 'info');
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, `posts/${post.id}`);
+    }
+  };
+
+  const handleHide = async () => {
+    if (!myUid) return;
+    try {
+      await updateDoc(doc(db, 'users', myUid), {
+        hiddenPostIds: arrayUnion(post.id),
+        updatedAt: serverTimestamp(),
+      });
+      setMenuOpen(false);
+      showToast('Post hidden from your feed.', 'info');
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `users/${myUid}`);
+    }
+  };
+
+  const handleReport = async () => {
+    if (!myUid || reportReason.trim().length < 3) return;
+    try {
+      await addDoc(collection(db, 'reports'), {
+        reporterUid: myUid,
+        targetType: post.kind === 'reel' ? 'reel' : 'post',
+        targetId: post.id,
+        reason: reportReason.trim().slice(0, 400),
+        status: 'open',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      setReportOpen(false);
+      setReportReason('');
+      showToast('Report submitted for moderation review.', 'success');
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, 'reports');
+    }
+  };
+
+  const handleTranslate = async () => {
+    if (translated) {
+      setTranslated(null);
+      return;
+    }
+    if (!post.caption.trim()) return;
+    setTranslating(true);
+    try {
+      const res = await callNexoraGimini({
+        mode: 'translate',
+        prompt: post.caption,
+        language: 'English',
+      });
+      setTranslated(res.text);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Translation unavailable.', 'error');
+    } finally {
+      setTranslating(false);
+    }
+  };
+
+  const validMedia = (post.mediaUrls || []).filter((u) => isSafeUrl(u));
+  const currentMedia = validMedia[mediaIdx];
+  const isVideoUrl = (u: string) => /\.(mp4|webm|mov)(\?|$)/i.test(u);
+  const filterClass = post.filter ? `filter-${post.filter}` : 'filter-none';
+
+  return (
+    <article className="rounded-3xl bg-white dark:bg-[#131622] border border-zinc-200 dark:border-zinc-800 overflow-hidden">
+      {/* Header */}
+      <div className="px-4 sm:px-5 py-3.5 flex items-center justify-between gap-3">
+        <div
+          onClick={() => onOpenProfile(post.authorUid)}
+          className="flex items-center gap-3 min-w-0 cursor-pointer"
+        >
+          <Avatar
+            src={author?.photoURL}
+            name={author?.displayName || 'NEXORA Member'}
+            size="md"
+            showStatus
+            isOnline={onlineUids.has(post.authorUid)}
+          />
+          <div className="min-w-0">
+            <p className="text-sm font-semibold text-zinc-950 dark:text-white flex items-center gap-1 truncate">
+              <span className="truncate">{author?.displayName || 'NEXORA Member'}</span>
+              {author?.isVerified && <VerifiedBadge className="w-3.5 h-3.5" />}
+            </p>
+            <p className="text-xs text-zinc-500 dark:text-zinc-400 flex items-center gap-1.5 truncate">
+              <span>@{author?.username || 'member'}</span>
+              <span aria-hidden="true">·</span>
+              <span>{formatRelativeTime(post.createdAt)}</span>
+              <span aria-hidden="true">·</span>
+              <span className="capitalize">{post.privacy}</span>
+              {post.isDraft && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span className="text-orange-500 font-medium">Draft</span>
+                </>
+              )}
+            </p>
+          </div>
+        </div>
+
+        <div className="relative">
+          <button
+            onClick={() => setMenuOpen((o) => !o)}
+            aria-label="Post options"
+            className="min-h-[40px] min-w-[40px] rounded-xl hover:bg-zinc-100 dark:hover:bg-zinc-800 flex items-center justify-center text-zinc-500"
+          >
+            <MoreHorizontal className="w-5 h-5" />
+          </button>
+          {menuOpen && (
+            <div
+              onMouseLeave={() => setMenuOpen(false)}
+              className="absolute right-0 mt-1 w-48 rounded-2xl bg-white dark:bg-[#191D2D] border border-zinc-200 dark:border-zinc-700 shadow-xl py-1.5 z-20 text-xs font-medium"
+            >
+              {isOwner && (
+                <>
+                  <button
+                    onClick={() => {
+                      setEditing(true);
+                      setEditCaption(post.caption);
+                      setMenuOpen(false);
+                    }}
+                    className="w-full px-3.5 py-2 text-left hover:bg-zinc-100 dark:hover:bg-zinc-800 flex items-center gap-2"
+                  >
+                    <Pencil className="w-3.5 h-3.5" /> Edit post
+                  </button>
+                  {post.isDraft && (
+                    <button
+                      onClick={async () => {
+                        await updateDoc(doc(db, 'posts', post.id), { isDraft: false, updatedAt: serverTimestamp() });
+                        setMenuOpen(false);
+                        showToast('Draft published!', 'success');
+                      }}
+                      className="w-full px-3.5 py-2 text-left text-purple-600 dark:text-purple-400 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                    >
+                      Publish draft now
+                    </button>
+                  )}
+                  <button
+                    onClick={() => {
+                      setMenuOpen(false);
+                      handleDelete();
+                    }}
+                    className="w-full px-3.5 py-2 text-left text-red-600 hover:bg-red-500/10 flex items-center gap-2"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" /> Delete post
+                  </button>
+                </>
+              )}
+              {post.caption && (
+                <button
+                  onClick={() => {
+                    setMenuOpen(false);
+                    handleTranslate();
+                  }}
+                  className="w-full px-3.5 py-2 text-left hover:bg-zinc-100 dark:hover:bg-zinc-800 flex items-center gap-2"
+                >
+                  <Languages className="w-3.5 h-3.5" /> {translated ? 'Show original' : 'Translate with Gemini'}
+                </button>
+              )}
+              {!isOwner && (
+                <>
+                  <button
+                    onClick={handleHide}
+                    className="w-full px-3.5 py-2 text-left hover:bg-zinc-100 dark:hover:bg-zinc-800 flex items-center gap-2"
+                  >
+                    <EyeOff className="w-3.5 h-3.5" /> Hide post
+                  </button>
+                  <button
+                    onClick={() => {
+                      setMenuOpen(false);
+                      setReportOpen(true);
+                    }}
+                    className="w-full px-3.5 py-2 text-left text-red-600 hover:bg-red-500/10 flex items-center gap-2"
+                  >
+                    <Flag className="w-3.5 h-3.5" /> Report post
+                  </button>
+                </>
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Caption & Metadata */}
+      {(post.caption || editing || post.location || post.repostOfId) && (
+        <div className="px-4 sm:px-5 pb-3 space-y-2">
+          {post.repostOfId && (
+            <p className="text-xs text-zinc-500 dark:text-zinc-400 inline-flex items-center gap-1">
+              <Repeat2 className="w-3.5 h-3.5" /> Reposted
+            </p>
+          )}
+          {editing ? (
+            <div className="space-y-2">
+              <textarea
+                value={editCaption}
+                onChange={(e) => setEditCaption(e.target.value)}
+                rows={3}
+                className="w-full p-3 rounded-xl bg-zinc-100 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-700 text-sm focus:outline-none focus:ring-2 focus:ring-purple-500"
+              />
+              <div className="flex justify-end gap-2">
+                <button
+                  onClick={() => setEditing(false)}
+                  className="px-3 py-1.5 rounded-lg text-xs font-medium text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                >
+                  Cancel
+                </button>
+                <button
+                  onClick={handleSaveEdit}
+                  className="px-3.5 py-1.5 rounded-lg nexora-gradient text-white text-xs font-semibold"
+                >
+                  Save
+                </button>
+              </div>
+            </div>
+          ) : (
+            post.caption && (
+              <p className="text-[15px] text-zinc-900 dark:text-zinc-100 leading-relaxed whitespace-pre-wrap break-words">
+                {translated || post.caption}
+              </p>
+            )
+          )}
+          {translating && <p className="text-xs text-blue-500">Translating with Google Gemini...</p>}
+          {post.hashtags && post.hashtags.length > 0 && (
+            <p className="text-xs text-purple-600 dark:text-purple-400 flex flex-wrap gap-x-2 gap-y-0.5">
+              {post.hashtags.map((tag) => (
+                <span key={tag}>{tag.startsWith('#') ? tag : `#${tag}`}</span>
+              ))}
+            </p>
+          )}
+          {post.location && (
+            <p className="text-xs text-zinc-500 dark:text-zinc-400 inline-flex items-center gap-1">
+              <MapPin className="w-3.5 h-3.5" />
+              <span>{post.location}</span>
+            </p>
+          )}
+        </div>
+      )}
+
+      {/* Music strip if attached */}
+      {post.musicTrack && (
+        <div className="mx-4 sm:mx-5 mb-3 px-3 py-2 rounded-xl bg-zinc-50 dark:bg-zinc-900/80 border border-zinc-200 dark:border-zinc-800 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <Music2 className="w-4 h-4 text-purple-600 dark:text-purple-400 shrink-0" />
+            <span className="text-xs font-medium text-zinc-800 dark:text-zinc-200 truncate">
+              {post.musicTrack.title} · {post.musicTrack.artist}
+            </span>
+          </div>
+          <button
+            onClick={() => playTrackPreview(post.musicTrack!)}
+            className="w-8 h-8 rounded-lg bg-zinc-900 dark:bg-white text-white dark:text-zinc-950 flex items-center justify-center shrink-0"
+            aria-label="Play song preview"
+          >
+            {playingTrack?.trackId === post.musicTrack.trackId && isTrackPlaying ? (
+              <Pause className="w-3.5 h-3.5" />
+            ) : (
+              <Play className="w-3.5 h-3.5 ml-0.5" />
+            )}
+          </button>
+        </div>
+      )}
+
+      {/* Media Carousel */}
+      {currentMedia && (
+        <div className="relative bg-black">
+          {isVideoUrl(currentMedia) || post.kind === 'video' || post.kind === 'reel' ? (
+            <video
+              src={currentMedia}
+              controls
+              playsInline
+              className={`w-full max-h-[540px] object-contain mx-auto ${filterClass}`}
+            />
+          ) : (
+            <img
+              src={currentMedia}
+              alt={post.caption || 'Post media'}
+              referrerPolicy="no-referrer"
+              onClick={() => setLightboxUrl(currentMedia)}
+              className={`w-full max-h-[540px] object-cover cursor-zoom-in ${filterClass}`}
+            />
+          )}
+          {validMedia.length > 1 && (
+            <>
+              {mediaIdx > 0 && (
+                <button
+                  onClick={() => setMediaIdx((i) => i - 1)}
+                  className="absolute left-3 top-1/2 -translate-y-1/2 w-9 h-9 rounded-full bg-black/60 text-white flex items-center justify-center hover:bg-black/80"
+                  aria-label="Previous media"
+                >
+                  <ChevronLeft className="w-5 h-5" />
+                </button>
+              )}
+              {mediaIdx < validMedia.length - 1 && (
+                <button
+                  onClick={() => setMediaIdx((i) => i + 1)}
+                  className="absolute right-3 top-1/2 -translate-y-1/2 w-9 h-9 rounded-full bg-black/60 text-white flex items-center justify-center hover:bg-black/80"
+                  aria-label="Next media"
+                >
+                  <ChevronRight className="w-5 h-5" />
+                </button>
+              )}
+              <span className="absolute top-3 right-3 px-2.5 py-1 rounded-lg bg-black/65 text-white text-[11px] font-mono tabular-nums">
+                {mediaIdx + 1} / {validMedia.length}
+              </span>
+            </>
+          )}
+        </div>
+      )}
+
+      {/* Action Bar */}
+      <div className="px-3 sm:px-4 py-2 border-t border-zinc-100 dark:border-zinc-800/80 flex items-center justify-between gap-1">
+        <div className="flex items-center gap-1">
+          <button
+            onClick={toggleLike}
+            className={`min-h-[42px] px-3 rounded-xl inline-flex items-center gap-1.5 text-xs font-semibold transition-colors ${
+              liked
+                ? 'text-pink-500 bg-pink-500/10'
+                : 'text-zinc-600 dark:text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800'
+            }`}
+          >
+            <Heart className={`w-4 h-4 ${liked ? 'fill-pink-500' : ''}`} />
+            <span className="tabular-nums">{post.likesCount}</span>
+          </button>
+
+          <button
+            onClick={() => setCommentsOpen((o) => !o)}
+            className="min-h-[42px] px-3 rounded-xl inline-flex items-center gap-1.5 text-xs font-semibold text-zinc-600 dark:text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-colors"
+          >
+            <MessageCircle className="w-4 h-4" />
+            <span className="tabular-nums">{post.commentsCount}</span>
+          </button>
+
+          <button
+            onClick={handleRepost}
+            className="min-h-[42px] px-3 rounded-xl inline-flex items-center gap-1.5 text-xs font-semibold text-zinc-600 dark:text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-colors"
+          >
+            <Repeat2 className="w-4 h-4" />
+            <span className="tabular-nums">{post.repostsCount}</span>
+          </button>
+
+          <button
+            onClick={() => {
+              if (onShareToMessage) {
+                onShareToMessage(post);
+              } else {
+                navigator.clipboard?.writeText(window.location.href).catch(() => {});
+                showToast('Post link copied.', 'success');
+              }
+            }}
+            className="min-h-[42px] px-3 rounded-xl inline-flex items-center gap-1.5 text-xs font-semibold text-zinc-600 dark:text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-colors"
+            aria-label="Share post"
+          >
+            <Share2 className="w-4 h-4" />
+          </button>
+        </div>
+
+        <button
+          onClick={toggleBookmark}
+          aria-label="Save post"
+          className={`min-h-[42px] min-w-[42px] rounded-xl flex items-center justify-center transition-colors ${
+            isSaved
+              ? 'text-purple-600 dark:text-purple-400 bg-purple-600/10'
+              : 'text-zinc-600 dark:text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800'
+          }`}
+        >
+          <Bookmark className={`w-4 h-4 ${isSaved ? 'fill-current' : ''}`} />
+        </button>
+      </div>
+
+      {/* Comments Section */}
+      {commentsOpen && (
+        <div className="px-4 sm:px-5 py-3.5 border-t border-zinc-100 dark:border-zinc-800 bg-zinc-50/70 dark:bg-[#0F121D] space-y-3">
+          {comments.length === 0 ? (
+            <p className="text-xs text-zinc-500 text-center py-2">No comments yet. Be the first to comment.</p>
+          ) : (
+            <div className="space-y-2.5 max-h-60 overflow-y-auto pr-1">
+              {comments.map((c) => {
+                const ca = profilesMap[c.authorUid];
+                return (
+                  <div
+                    key={c.id}
+                    className={`flex items-start gap-2.5 ${c.parentCommentId ? 'ml-7' : ''}`}
+                  >
+                    <Avatar src={ca?.photoURL} name={ca?.displayName} size="xs" onClick={() => onOpenProfile(c.authorUid)} />
+                    <div className="flex-1 min-w-0">
+                      <p className="text-xs">
+                        <span className="font-semibold text-zinc-900 dark:text-white">{ca?.displayName || 'Member'}</span>{' '}
+                        <span className="text-zinc-400">{formatRelativeTime(c.createdAt)}</span>
+                      </p>
+                      <p className="text-sm text-zinc-800 dark:text-zinc-200 mt-0.5 break-words">{c.text}</p>
+                      <button
+                        onClick={() => setReplyTo(c)}
+                        className="text-[11px] text-zinc-500 hover:text-purple-600 dark:hover:text-purple-400 mt-0.5 font-medium"
+                      >
+                        Reply
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {replyTo && (
+            <div className="flex items-center justify-between text-xs text-purple-600 dark:text-purple-400 bg-purple-600/10 px-3 py-1.5 rounded-lg">
+              <span className="truncate">Replying to {profilesMap[replyTo.authorUid]?.displayName || 'comment'}</span>
+              <button onClick={() => setReplyTo(null)}>
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              handleAddComment();
+            }}
+            className="flex items-center gap-2"
+          >
+            <input
+              type="text"
+              value={commentText}
+              onChange={(e) => setCommentText(e.target.value)}
+              placeholder={replyTo ? 'Write a reply...' : 'Add a comment...'}
+              className="flex-1 px-3.5 py-2 rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-sm focus:outline-none focus:ring-2 focus:ring-purple-500"
+            />
+            <button
+              type="submit"
+              aria-label="Send comment"
+              className="min-h-[40px] min-w-[40px] rounded-xl nexora-gradient text-white flex items-center justify-center"
+            >
+              <Send className="w-4 h-4" />
+            </button>
+          </form>
+        </div>
+      )}
+
+      {/* Fullscreen Image Lightbox with Save */}
+      {lightboxUrl && (
+        <div
+          onClick={() => setLightboxUrl(null)}
+          className="fixed inset-0 z-50 bg-black/95 flex items-center justify-center p-4"
+        >
+          <div className="absolute top-4 right-4 flex items-center gap-2">
+            <a
+              href={lightboxUrl}
+              download
+              onClick={(e) => e.stopPropagation()}
+              className="min-h-[42px] px-4 rounded-xl bg-white/15 hover:bg-white/25 text-white text-xs font-semibold inline-flex items-center gap-2"
+            >
+              <Download className="w-4 h-4" /> Save
+            </a>
+            <button
+              onClick={() => setLightboxUrl(null)}
+              className="min-h-[42px] min-w-[42px] rounded-xl bg-white/15 hover:bg-white/25 text-white flex items-center justify-center"
+              aria-label="Close fullscreen image"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
+          <img
+            src={lightboxUrl}
+            alt="Full screen view"
+            referrerPolicy="no-referrer"
+            onClick={(e) => e.stopPropagation()}
+            className="max-w-full max-h-[90vh] object-contain rounded-xl"
+          />
+        </div>
+      )}
+
+      {/* Report Modal */}
+      {reportOpen && (
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="w-full max-w-md rounded-3xl bg-white dark:bg-[#131622] border border-zinc-200 dark:border-zinc-800 p-6">
+            <h3 className="font-display font-bold text-lg mb-2">Report Post</h3>
+            <p className="text-xs text-zinc-500 mb-3">
+              Explain why this content violates NEXORA community guidelines.
+            </p>
+            <textarea
+              value={reportReason}
+              onChange={(e) => setReportReason(e.target.value)}
+              rows={3}
+              placeholder="Spam, harassment, inappropriate content..."
+              className="w-full p-3 rounded-xl bg-zinc-100 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-sm focus:outline-none focus:ring-2 focus:ring-purple-500"
+            />
+            <div className="mt-4 flex justify-end gap-2">
+              <button onClick={() => setReportOpen(false)} className="px-4 py-2 rounded-xl text-xs font-semibold text-zinc-500">
+                Cancel
+              </button>
+              <button
+                onClick={handleReport}
+                className="px-4 py-2 rounded-xl bg-red-600 text-white text-xs font-semibold hover:bg-red-500"
+              >
+                Submit Report
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </article>
+  );
+}

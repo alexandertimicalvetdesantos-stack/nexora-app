@@ -1,0 +1,309 @@
+{
+  "entities": {
+    "Profile": {
+      "title": "Profile",
+      "description": "Public user profile isolated from PII (no email or private settings). Uses friend count only (no followers/following).",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "username": { "type": "string", "minLength": 2, "maxLength": 40, "pattern": "^[a-z0-9_.]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "bio": { "type": "string", "maxLength": 300 },
+        "location": { "type": "string", "maxLength": 100 },
+        "website": { "type": "string", "maxLength": 200 },
+        "photoURL": { "type": "string", "maxLength": 500 },
+        "coverURL": { "type": "string", "maxLength": 500 },
+        "isPrivate": { "type": "boolean" },
+        "isVerified": { "type": "boolean" },
+        "theme": { "type": "string", "enum": ["purple", "orange", "pink", "slate"] },
+        "friendsCount": { "type": "integer" },
+        "hideActivityStatus": { "type": "boolean" },
+        "lastSeenAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "username", "displayName", "isPrivate", "isVerified", "theme", "friendsCount", "hideActivityStatus", "createdAt", "updatedAt"]
+    },
+    "UserPrivate": {
+      "title": "UserPrivate",
+      "description": "Private user account data including PII (email) and personal preferences, readable only by owner or admin.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "email": { "type": "string", "format": "email", "maxLength": 254 },
+        "language": { "type": "string", "maxLength": 16 },
+        "quietMode": { "type": "boolean" },
+        "focusMode": { "type": "boolean" },
+        "reducedMotion": { "type": "boolean" },
+        "fontSize": { "type": "string", "enum": ["sm", "md", "lg"] },
+        "friendRequestPermission": { "type": "string", "enum": ["everyone", "friends_of_friends"] },
+        "messagePrivacy": { "type": "string", "enum": ["everyone", "friends"] },
+        "notificationSound": { "type": "boolean" },
+        "hiddenPostIds": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "createdAt", "updatedAt"]
+    },
+    "FriendRequest": {
+      "title": "FriendRequest",
+      "description": "Facebook-style bidirectional friend request with composite ID {fromUid}__{toUid}.",
+      "type": "object",
+      "properties": {
+        "fromUid": { "type": "string", "maxLength": 128 },
+        "toUid": { "type": "string", "maxLength": 128 },
+        "status": { "type": "string", "enum": ["pending", "accepted", "rejected", "cancelled"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["fromUid", "toUid", "status", "createdAt", "updatedAt"]
+    },
+    "Friendship": {
+      "title": "Friendship",
+      "description": "Accepted mutual friendship with deterministic composite ID {minUid}__{maxUid}.",
+      "type": "object",
+      "properties": {
+        "uid1": { "type": "string", "maxLength": 128 },
+        "uid2": { "type": "string", "maxLength": 128 },
+        "members": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid1", "uid2", "members", "createdAt"]
+    },
+    "BlockRecord": {
+      "title": "BlockRecord",
+      "description": "User block or restrict entry keyed by {blockerUid}__{blockedUid}.",
+      "type": "object",
+      "properties": {
+        "blockerUid": { "type": "string", "maxLength": 128 },
+        "blockedUid": { "type": "string", "maxLength": 128 },
+        "kind": { "type": "string", "enum": ["block", "restrict"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["blockerUid", "blockedUid", "kind", "createdAt"]
+    },
+    "Note": {
+      "title": "Note",
+      "description": "NEXORA Share Note displayed at the top of Profile and Home, with optional licensed music preview.",
+      "type": "object",
+      "properties": {
+        "authorUid": { "type": "string", "maxLength": 128 },
+        "text": { "type": "string", "maxLength": 160 },
+        "privacy": { "type": "string", "enum": ["public", "friends"] },
+        "musicTrack": { "type": "object" },
+        "reactionsCount": { "type": "integer" },
+        "repliesCount": { "type": "integer" },
+        "expiresAtMs": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["authorUid", "text", "privacy", "reactionsCount", "repliesCount", "expiresAtMs", "createdAt", "updatedAt"]
+    },
+    "Post": {
+      "title": "Post",
+      "description": "Feed post or vertical Reel created by an authenticated user.",
+      "type": "object",
+      "properties": {
+        "authorUid": { "type": "string", "maxLength": 128 },
+        "kind": { "type": "string", "enum": ["text", "photo", "video", "reel"] },
+        "caption": { "type": "string", "maxLength": 2200 },
+        "mediaUrls": { "type": "array" },
+        "coverUrl": { "type": "string", "maxLength": 500 },
+        "filter": { "type": "string", "maxLength": 40 },
+        "location": { "type": "string", "maxLength": 120 },
+        "hashtags": { "type": "array" },
+        "mentions": { "type": "array" },
+        "musicTrack": { "type": "object" },
+        "privacy": { "type": "string", "enum": ["public", "friends", "private"] },
+        "isDraft": { "type": "boolean" },
+        "repostOfId": { "type": "string", "maxLength": 128 },
+        "communityId": { "type": "string", "maxLength": 128 },
+        "likesCount": { "type": "integer" },
+        "commentsCount": { "type": "integer" },
+        "repostsCount": { "type": "integer" },
+        "savesCount": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["authorUid", "kind", "caption", "mediaUrls", "privacy", "isDraft", "likesCount", "commentsCount", "repostsCount", "savesCount", "createdAt", "updatedAt"]
+    },
+    "Story": {
+      "title": "Story",
+      "description": "24-hour story with optional music preview, stickers, and highlight support.",
+      "type": "object",
+      "properties": {
+        "authorUid": { "type": "string", "maxLength": 128 },
+        "kind": { "type": "string", "enum": ["text", "photo", "video"] },
+        "text": { "type": "string", "maxLength": 400 },
+        "bgStyle": { "type": "string", "maxLength": 60 },
+        "mediaUrl": { "type": "string", "maxLength": 500 },
+        "musicTrack": { "type": "object" },
+        "stickerType": { "type": "string", "maxLength": 30 },
+        "stickerText": { "type": "string", "maxLength": 160 },
+        "location": { "type": "string", "maxLength": 100 },
+        "privacy": { "type": "string", "enum": ["public", "friends", "close_friends"] },
+        "isHighlight": { "type": "boolean" },
+        "highlightTitle": { "type": "string", "maxLength": 40 },
+        "viewersCount": { "type": "integer" },
+        "reactionsCount": { "type": "integer" },
+        "expiresAtMs": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["authorUid", "kind", "privacy", "isHighlight", "viewersCount", "reactionsCount", "expiresAtMs", "createdAt"]
+    },
+    "Conversation": {
+      "title": "Conversation",
+      "description": "One-to-one or group messaging conversation.",
+      "type": "object",
+      "properties": {
+        "isGroup": { "type": "boolean" },
+        "title": { "type": "string", "maxLength": 80 },
+        "members": { "type": "array" },
+        "createdBy": { "type": "string", "maxLength": 128 },
+        "lastMessageText": { "type": "string", "maxLength": 300 },
+        "lastMessageSenderUid": { "type": "string", "maxLength": 128 },
+        "theme": { "type": "string", "maxLength": 30 },
+        "disappearingSeconds": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["isGroup", "members", "createdBy", "createdAt", "updatedAt"]
+    },
+    "Message": {
+      "title": "Message",
+      "description": "Individual chat message inside a conversation subcollection.",
+      "type": "object",
+      "properties": {
+        "senderUid": { "type": "string", "maxLength": 128 },
+        "text": { "type": "string", "maxLength": 2000 },
+        "kind": { "type": "string", "enum": ["text", "image", "video", "voice", "file", "post_share"] },
+        "mediaUrl": { "type": "string", "maxLength": 500 },
+        "fileName": { "type": "string", "maxLength": 160 },
+        "replyToId": { "type": "string", "maxLength": 128 },
+        "replyToText": { "type": "string", "maxLength": 200 },
+        "status": { "type": "string", "enum": ["sent", "delivered", "read"] },
+        "isEdited": { "type": "boolean" },
+        "isDeleted": { "type": "boolean" },
+        "reaction": { "type": "string", "maxLength": 16 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["senderUid", "kind", "text", "status", "isEdited", "isDeleted", "createdAt", "updatedAt"]
+    },
+    "CallLog": {
+      "title": "CallLog",
+      "description": "Audio or video call history record between participants.",
+      "type": "object",
+      "properties": {
+        "callerUid": { "type": "string", "maxLength": 128 },
+        "calleeUid": { "type": "string", "maxLength": 128 },
+        "participants": { "type": "array" },
+        "mode": { "type": "string", "enum": ["audio", "video"] },
+        "status": { "type": "string", "enum": ["ringing", "connected", "ended", "missed", "declined"] },
+        "durationSeconds": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["callerUid", "calleeUid", "participants", "mode", "status", "durationSeconds", "createdAt", "updatedAt"]
+    },
+    "Notification": {
+      "title": "Notification",
+      "description": "User notification record.",
+      "type": "object",
+      "properties": {
+        "recipientUid": { "type": "string", "maxLength": 128 },
+        "actorUid": { "type": "string", "maxLength": 128 },
+        "kind": { "type": "string", "maxLength": 40 },
+        "title": { "type": "string", "maxLength": 120 },
+        "body": { "type": "string", "maxLength": 240 },
+        "targetId": { "type": "string", "maxLength": 128 },
+        "isRead": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["recipientUid", "actorUid", "kind", "title", "isRead", "createdAt"]
+    },
+    "Community": {
+      "title": "Community",
+      "description": "NEXORA Community separate from friendships.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "description": { "type": "string", "maxLength": 500 },
+        "category": { "type": "string", "maxLength": 40 },
+        "privacy": { "type": "string", "enum": ["public", "private"] },
+        "rules": { "type": "string", "maxLength": 1000 },
+        "creatorUid": { "type": "string", "maxLength": 128 },
+        "membersCount": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["name", "description", "category", "privacy", "creatorUid", "membersCount", "createdAt"]
+    },
+    "EventItem": {
+      "title": "EventItem",
+      "description": "Live room or scheduled community event.",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "description": { "type": "string", "maxLength": 500 },
+        "location": { "type": "string", "maxLength": 120 },
+        "startsAt": { "type": "string", "maxLength": 64 },
+        "privacy": { "type": "string", "enum": ["public", "friends"] },
+        "isLive": { "type": "boolean" },
+        "hostUid": { "type": "string", "maxLength": 128 },
+        "attendeesCount": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["title", "startsAt", "privacy", "isLive", "hostUid", "attendeesCount", "createdAt"]
+    },
+    "Report": {
+      "title": "Report",
+      "description": "User or content moderation report reviewed by admins.",
+      "type": "object",
+      "properties": {
+        "reporterUid": { "type": "string", "maxLength": 128 },
+        "targetType": { "type": "string", "enum": ["post", "user", "comment", "reel", "community"] },
+        "targetId": { "type": "string", "maxLength": 128 },
+        "reason": { "type": "string", "maxLength": 400 },
+        "status": { "type": "string", "enum": ["open", "resolved", "dismissed"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["reporterUid", "targetType", "targetId", "reason", "status", "createdAt", "updatedAt"]
+    },
+    "MusicFavorite": {
+      "title": "MusicFavorite",
+      "description": "User favorite or recently played licensed track metadata.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "trackId": { "type": "string", "maxLength": 64 },
+        "title": { "type": "string", "maxLength": 160 },
+        "artist": { "type": "string", "maxLength": 160 },
+        "artworkUrl": { "type": "string", "maxLength": 500 },
+        "previewUrl": { "type": "string", "maxLength": 500 },
+        "region": { "type": "string", "maxLength": 40 },
+        "kind": { "type": "string", "enum": ["favorite", "recent"] },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "trackId", "title", "artist", "kind", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/profiles/{uid}": { "schema": "Profile", "description": "Public user profiles (PII-free)." },
+    "/users/{uid}": { "schema": "UserPrivate", "description": "Private user account data and settings." },
+    "/friendRequests/{requestId}": { "schema": "FriendRequest", "description": "Pending and historical friend requests." },
+    "/friendships/{friendshipId}": { "schema": "Friendship", "description": "Mutual accepted friendships." },
+    "/blocks/{blockId}": { "schema": "BlockRecord", "description": "Blocked and restricted users." },
+    "/notes/{noteId}": { "schema": "Note", "description": "NEXORA Share Notes." },
+    "/posts/{postId}": { "schema": "Post", "description": "Posts and vertical Reels." },
+    "/stories/{storyId}": { "schema": "Story", "description": "24-hour Stories and Highlights." },
+    "/conversations/{conversationId}": { "schema": "Conversation", "description": "1:1 and group chat threads." },
+    "/conversations/{conversationId}/messages/{messageId}": { "schema": "Message", "description": "Messages inside a conversation." },
+    "/calls/{callId}": { "schema": "CallLog", "description": "Audio and video call logs." },
+    "/notifications/{notificationId}": { "schema": "Notification", "description": "User activity notifications." },
+    "/communities/{communityId}": { "schema": "Community", "description": "Public and private communities." },
+    "/events/{eventId}": { "schema": "EventItem", "description": "Live rooms and scheduled events." },
+    "/reports/{reportId}": { "schema": "Report", "description": "Moderation reports." },
+    "/musicFavorites/{favId}": { "schema": "MusicFavorite", "description": "User favorite and recently played music." }
+  }
+}

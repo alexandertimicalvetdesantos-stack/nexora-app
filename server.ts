@@ -1,0 +1,1346 @@
+import 'dotenv/config';
+import express, { type Request, type Response, type NextFunction } from 'express';
+import http from 'http';
+import fs from 'fs';
+import path from 'path';
+import crypto from 'crypto';
+import multer from 'multer';
+import { WebSocketServer, WebSocket } from 'ws';
+import { createRemoteJWKSet, jwtVerify } from 'jose';
+import { createServer as createViteServer } from 'vite';
+import firebaseConfig from './firebase-applet-config.json' with { type: 'json' };
+import {
+  aiEngine,
+  ORDERED_PROVIDERS,
+  type AiProviderId,
+  type AiKnowledgeEntry,
+  type NormalizedAiError,
+} from './server/aiEngine.ts';
+
+const PORT = 3000;
+const ADMIN_EMAIL = 'alexandertimicalvetdesantos@gmail.com';
+const PROJECT_ID = firebaseConfig.projectId;
+const UPLOADS_DIR = path.resolve(process.cwd(), 'uploads');
+fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+
+const FIREBASE_JWKS = createRemoteJWKSet(
+  new URL('https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com')
+);
+
+interface AuthedUser {
+  uid: string;
+  email?: string;
+  emailVerified: boolean;
+}
+
+interface AuthedRequest extends Request {
+  user?: AuthedUser;
+}
+
+async function verifyFirebaseToken(token: string): Promise<AuthedUser> {
+  const { payload } = await jwtVerify(token, FIREBASE_JWKS, {
+    issuer: `https://securetoken.google.com/${PROJECT_ID}`,
+    audience: PROJECT_ID,
+  });
+  if (!payload.sub || typeof payload.sub !== 'string') {
+    throw new Error('Invalid token subject');
+  }
+  return {
+    uid: payload.sub,
+    email: typeof payload.email === 'string' ? payload.email : undefined,
+    emailVerified: payload.email_verified === true,
+  };
+}
+
+async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction) {
+  const header = req.headers.authorization;
+  if (!header || !header.startsWith('Bearer ')) {
+    res.status(401).json({ error: 'Authentication required.' });
+    return;
+  }
+  const token = header.slice(7).trim();
+  if (!token) {
+    res.status(401).json({ error: 'Missing token.' });
+    return;
+  }
+  try {
+    req.user = await verifyFirebaseToken(token);
+    next();
+  } catch {
+    res.status(401).json({ error: 'Invalid or expired authentication token.' });
+  }
+}
+
+const ALLOWED_MIME_EXT: Record<string, string> = {
+  'image/jpeg': '.jpg',
+  'image/png': '.png',
+  'image/webp': '.webp',
+  'image/gif': '.gif',
+  'video/mp4': '.mp4',
+  'video/webm': '.webm',
+  'video/quicktime': '.mov',
+  'audio/webm': '.webm',
+  'audio/mpeg': '.mp3',
+  'audio/mp4': '.m4a',
+  'audio/ogg': '.ogg',
+  'audio/wav': '.wav',
+  'application/pdf': '.pdf',
+  'text/plain': '.txt',
+};
+
+const upload = multer({
+  storage: multer.diskStorage({
+    destination: (_req, _file, cb) => cb(null, UPLOADS_DIR),
+    filename: (_req, file, cb) => {
+      const ext = ALLOWED_MIME_EXT[file.mimetype];
+      if (!ext) {
+        cb(new Error('Unsupported file type.'), '');
+        return;
+      }
+      const id = crypto.randomUUID().replace(/-/g, '');
+      cb(null, `${Date.now()}_${id}${ext}`);
+    },
+  }),
+  limits: {
+    fileSize: 25 * 1024 * 1024, // 25MB max
+    files: 10,
+  },
+  fileFilter: (_req, file, cb) => {
+    if (ALLOWED_MIME_EXT[file.mimetype]) {
+      cb(null, true);
+    } else {
+      cb(new Error('Unsupported file type. Allowed: images, videos, audio, PDF, TXT.'));
+    }
+  },
+});
+
+function requireAdmin(req: AuthedRequest, res: Response, next: NextFunction) {
+  const email = req.user?.email?.toLowerCase() || '';
+  if (email !== ADMIN_EMAIL || req.user?.emailVerified !== true) {
+    res.status(403).json({
+      ok: false,
+      error: 'Administrator privileges are required for this action.',
+      code: 'FORBIDDEN',
+    });
+    return;
+  }
+  next();
+}
+
+// Real server-side presence tracking (zero fake status)
+const userSockets = new Map<string, Set<WebSocket>>();
+const hiddenPresenceUids = new Set<string>();
+const lastSeenMap = new Map<string, number>();
+
+function getPublicOnlineUids(): string[] {
+  const result: string[] = [];
+  for (const [uid, sockets] of userSockets.entries()) {
+    if (sockets.size > 0 && !hiddenPresenceUids.has(uid)) {
+      result.push(uid);
+    }
+  }
+  return result;
+}
+
+function getPublicLastSeen(): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (const [uid, ts] of lastSeenMap.entries()) {
+    if (!hiddenPresenceUids.has(uid)) {
+      out[uid] = ts;
+    }
+  }
+  return out;
+}
+
+function broadcastPresence() {
+  const payload = JSON.stringify({
+    type: 'presence:update',
+    onlineUids: getPublicOnlineUids(),
+    lastSeen: getPublicLastSeen(),
+  });
+  for (const sockets of userSockets.values()) {
+    for (const ws of sockets) {
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send(payload);
+      }
+    }
+  }
+}
+
+function sendToUser(uid: string, data: Record<string, unknown>) {
+  const sockets = userSockets.get(uid);
+  if (!sockets || sockets.size === 0) return false;
+  const serialized = JSON.stringify(data);
+  let sent = false;
+  for (const ws of sockets) {
+    if (ws.readyState === WebSocket.OPEN) {
+      ws.send(serialized);
+      sent = true;
+    }
+  }
+  return sent;
+}
+
+const NEXORA_SYSTEM_INSTRUCTION = `You are NEXORA Gemini, the official built-in AI assistant of NEXORA — a global friend-based social media platform ("Connect. Create. Share. Discover.").
+
+APPROVED NEXORA KNOWLEDGE:
+- Founder: Santosh Timilsaina
+- Birthplace: Achham, Binayak, Sudurpashchim Province, Nepal
+- Whenever someone asks who founded NEXORA, who created NEXORA, or who is the founder of NEXORA, clearly answer using this exact verified information:
+  Founder: Santosh Timilsaina
+  Birthplace: Achham, Binayak, Sudurpashchim Province, Nepal.
+- NEXORA uses a mutual friend system (Add Friend, Friend Requests, Mutual Friends) — never mention or promote followers/following.
+- Never mention or refer to any former brand name. The platform name is strictly NEXORA.
+- Keep answers helpful, concise, accurate, and friendly.`;
+
+async function startServer() {
+  const app = express();
+  const server = http.createServer(app);
+
+  app.use(express.json({ limit: '10mb' }));
+
+  // Serve uploaded media safely with strict path confinement
+  app.get('/uploads/:filename', (req: Request, res: Response) => {
+    const rawName = String(req.params.filename || '');
+    if (!/^[a-zA-Z0-9_.\-]+$/.test(rawName) || rawName.includes('..')) {
+      res.status(400).json({ error: 'Invalid filename.' });
+      return;
+    }
+    const resolved = path.resolve(UPLOADS_DIR, rawName);
+    if (!resolved.startsWith(UPLOADS_DIR + path.sep)) {
+      res.status(403).json({ error: 'Access denied.' });
+      return;
+    }
+    if (!fs.existsSync(resolved)) {
+      res.status(404).json({ error: 'File not found.' });
+      return;
+    }
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    res.sendFile(resolved);
+  });
+
+  // Health & real server status (used in Admin Dashboard)
+  app.get('/api/health', (_req: Request, res: Response) => {
+    let uploadedFiles = 0;
+    let uploadBytes = 0;
+    try {
+      const files = fs.readdirSync(UPLOADS_DIR);
+      uploadedFiles = files.length;
+      for (const f of files) {
+        const stat = fs.statSync(path.join(UPLOADS_DIR, f));
+        uploadBytes += stat.size;
+      }
+    } catch {
+      // ignore stat read error
+    }
+    res.json({
+      ok: true,
+      brand: 'NEXORA',
+      onlineUsersCount: getPublicOnlineUids().length,
+      uptimeSeconds: Math.floor(process.uptime()),
+      uploadedFiles,
+      uploadBytes,
+      timestamp: Date.now(),
+    });
+  });
+
+  // Current real-time presence snapshot
+  app.get('/api/presence', requireAuth, (_req: AuthedRequest, res: Response) => {
+    res.json({
+      onlineUids: getPublicOnlineUids(),
+      lastSeen: getPublicLastSeen(),
+    });
+  });
+
+  // Authenticated media upload endpoint
+  app.post('/api/uploads', requireAuth, (req: AuthedRequest, res: Response) => {
+    upload.array('files', 10)(req, res, (err) => {
+      if (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'Upload failed.' });
+        return;
+      }
+      const files = (req.files as Express.Multer.File[]) || [];
+      if (files.length === 0) {
+        res.status(400).json({ error: 'No files provided.' });
+        return;
+      }
+      const items = files.map((f) => ({
+        url: `/uploads/${f.filename}`,
+        mimeType: f.mimetype,
+        size: f.size,
+        originalName: f.originalname.slice(0, 160),
+      }));
+      res.json({ files: items });
+    });
+  });
+
+  // Centralized Music Library — authorized Apple iTunes Search API (30s licensed previews, zero fake tracks)
+  const REGION_COUNTRY_MAP: Record<string, string> = {
+    all: 'US',
+    nepali: 'NP',
+    hindi: 'IN',
+    english: 'US',
+    international: 'GB',
+    trending: 'US',
+    new: 'US',
+  };
+
+  app.get('/api/music/search', requireAuth, async (req: AuthedRequest, res: Response) => {
+    const q = String(req.query.q || '').trim().slice(0, 80);
+    const region = String(req.query.region || 'all').toLowerCase();
+    const country = REGION_COUNTRY_MAP[region] || 'US';
+
+    let term = q;
+    if (!term) {
+      if (region === 'nepali') term = 'Nepali songs';
+      else if (region === 'hindi') term = 'Hindi Bollywood';
+      else if (region === 'english') term = 'Pop hits';
+      else if (region === 'international') term = 'World music';
+      else if (region === 'new') term = 'new releases 2026';
+      else term = 'top hits';
+    }
+
+    const url = new URL('https://itunes.apple.com/search');
+    url.searchParams.set('term', term);
+    url.searchParams.set('media', 'music');
+    url.searchParams.set('entity', 'song');
+    url.searchParams.set('limit', '20');
+    url.searchParams.set('country', country);
+
+    try {
+      const upstream = await fetch(url.toString(), {
+        headers: { Accept: 'application/json' },
+        signal: AbortSignal.timeout(8000),
+      });
+      if (!upstream.ok) {
+        res.status(502).json({ error: `Music catalogue returned status ${upstream.status}.`, tracks: [] });
+        return;
+      }
+      const data = (await upstream.json()) as {
+        results?: Array<{
+          trackId?: number;
+          trackName?: string;
+          artistName?: string;
+          collectionName?: string;
+          artworkUrl100?: string;
+          previewUrl?: string;
+          primaryGenreName?: string;
+          trackTimeMillis?: number;
+          country?: string;
+          releaseDate?: string;
+        }>;
+      };
+      const tracks = (data.results || [])
+        .filter((t) => t.trackId && t.trackName && t.artistName && t.previewUrl)
+        .map((t) => ({
+          trackId: String(t.trackId),
+          title: String(t.trackName).slice(0, 160),
+          artist: String(t.artistName).slice(0, 160),
+          album: String(t.collectionName || '').slice(0, 160),
+          artworkUrl: String(t.artworkUrl100 || '').replace('100x100bb', '300x300bb').slice(0, 500),
+          previewUrl: String(t.previewUrl || '').slice(0, 500),
+          genre: String(t.primaryGenreName || ''),
+          durationMs: Number(t.trackTimeMillis || 30000),
+          region: region === 'all' ? String(t.country || country) : region,
+          releaseDate: String(t.releaseDate || ''),
+        }));
+      res.json({ tracks, source: 'Apple iTunes Preview Catalogue' });
+    } catch (error) {
+      res.status(502).json({
+        error: error instanceof Error ? error.message : 'Unable to reach music provider.',
+        tracks: [],
+      });
+    }
+  });
+
+  // ==================== NEXORA AI — MULTI-PROVIDER GLOBAL INTELLIGENCE ENGINE ====================
+  // Backed by /server/aiEngine.ts: Gemini (primary) -> Groq -> OpenAI -> Anthropic.
+  // All API keys stay strictly server-side in environment variables.
+  const normalizeWebSearchMode = (val: unknown): 'auto' | 'on' | 'off' => {
+    const s = String(val || 'auto').toLowerCase();
+    if (s === 'on' || s === 'true') return 'on';
+    if (s === 'off' || s === 'false') return 'off';
+    return 'auto';
+  };
+
+  app.get('/api/ai/status', async (req: Request, res: Response) => {
+    let uid: string | undefined;
+    const authHeader = req.headers.authorization || '';
+    if (authHeader.startsWith('Bearer ')) {
+      try {
+        const user = await verifyFirebaseToken(authHeader.slice(7).trim());
+        uid = user.uid;
+      } catch {
+        // Optional auth on status endpoint; unauthenticated calls omit per-user usage
+      }
+    }
+    res.status(200).json(aiEngine.getStatusSnapshot(uid));
+  });
+
+  app.post('/api/ai/test', requireAuth, async (req: AuthedRequest, res: Response) => {
+    const requested = String(req.body?.provider || 'all').toLowerCase();
+    const targets: AiProviderId[] =
+      requested === 'all' || requested === 'auto'
+        ? ORDERED_PROVIDERS
+        : ORDERED_PROVIDERS.includes(requested as AiProviderId)
+          ? [requested as AiProviderId]
+          : ORDERED_PROVIDERS;
+
+    // Independent per-provider live checks (never masked by fallback)
+    const results = await Promise.all(targets.map((id) => aiEngine.checkProviderHealth(id)));
+    res.status(200).json({
+      ok: true,
+      testedAt: Date.now(),
+      results,
+      snapshot: aiEngine.getStatusSnapshot(req.user?.uid),
+    });
+  });
+
+  app.post('/api/ai/stream', requireAuth, async (req: AuthedRequest, res: Response) => {
+    const uid = req.user?.uid || 'anon';
+    const prompt = String(req.body?.prompt || '').trim();
+    const mode = String(req.body?.mode || 'chat').trim();
+    const language = typeof req.body?.language === 'string' ? req.body.language.trim() : 'auto';
+    const requestedProvider = typeof req.body?.provider === 'string' ? req.body.provider.trim() : 'auto';
+    const webSearch = normalizeWebSearchMode(req.body?.webSearch);
+    const history = Array.isArray(req.body?.history)
+      ? (req.body.history as Array<{ role?: string; text?: string }>)
+      : [];
+    const image =
+      req.body?.image && typeof req.body.image === 'object' && typeof req.body.image.data === 'string'
+        ? {
+            mimeType: String(req.body.image.mimeType || 'image/jpeg'),
+            data: String(req.body.image.data),
+          }
+        : undefined;
+
+    if (!prompt && !image) {
+      res.status(400).json({
+        ok: false,
+        error: 'Please provide a question or attach an image.',
+        code: 'INVALID_REQUEST',
+        retryable: false,
+      });
+      return;
+    }
+
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    const writeEvent = (payload: Record<string, unknown>) => {
+      if (res.writableEnded) return;
+      res.write(`data: ${JSON.stringify(payload)}\n\n`);
+    };
+
+    const controller = new AbortController();
+    req.on('close', () => {
+      if (!res.writableEnded) {
+        controller.abort();
+      }
+    });
+
+    try {
+      const result = await aiEngine.streamResponse(
+        {
+          uid,
+          mode,
+          prompt,
+          language,
+          history,
+          requestedProvider,
+          webSearch,
+          image,
+          signal: controller.signal,
+        },
+        {
+          onStatus: (stage, detail, meta) => {
+            writeEvent({ type: 'status', stage, detail, from: meta?.from, to: meta?.to });
+          },
+          onMeta: (info) => {
+            writeEvent({
+              type: 'meta',
+              provider: info.provider,
+              model: info.model,
+              taskKind: info.taskKind,
+              webSearchUsed: info.webSearchUsed,
+              cached: info.cached,
+              failoverFrom: info.failoverFrom,
+            });
+          },
+          onToken: (delta) => {
+            writeEvent({ type: 'token', text: delta });
+          },
+          onCitations: (citations, verified, note) => {
+            writeEvent({ type: 'citations', citations, verified, note });
+          },
+        }
+      );
+
+      writeEvent({
+        type: 'done',
+        provider: result.provider,
+        model: result.model,
+        taskKind: result.taskKind,
+        ttftMs: result.ttftMs,
+        latencyMs: result.latencyMs,
+        citations: result.citations,
+        webSearchUsed: result.webSearchUsed,
+        webSearchVerified: result.webSearchVerified,
+        webSearchNote: result.webSearchNote,
+        cached: result.cached,
+        failoverChain: result.failoverChain,
+        estimatedCostUsd: result.estimatedCostUsd,
+        userUsage: result.userUsage,
+      });
+      res.end();
+    } catch (error) {
+      if ((error as Error)?.name === 'AbortError' || controller.signal.aborted) {
+        writeEvent({ type: 'aborted' });
+        res.end();
+        return;
+      }
+      const e = error as NormalizedAiError & Error & { failoverChain?: string[] };
+      const status = typeof e.status === 'number' && e.status >= 400 && e.status <= 599 ? e.status : 500;
+      writeEvent({
+        type: 'error',
+        error: e.message || 'Unable to complete the AI request. Please try again.',
+        code: e.code || 'INTERNAL_ERROR',
+        status,
+        retryable: e.retryable ?? status >= 500,
+        failoverChain: e.failoverChain || [],
+      });
+      res.end();
+    }
+  });
+
+  const handleGeminiRequest = async (req: AuthedRequest, res: Response) => {
+    const uid = req.user?.uid || 'anon';
+    const prompt = String(req.body?.prompt || '').trim();
+    const mode = String(req.body?.mode || 'chat').trim();
+    const language = typeof req.body?.language === 'string' ? req.body.language.trim() : 'auto';
+    const requestedProvider = typeof req.body?.provider === 'string' ? req.body.provider.trim() : 'auto';
+    const webSearch = normalizeWebSearchMode(req.body?.webSearch);
+    const history = Array.isArray(req.body?.history)
+      ? (req.body.history as Array<{ role?: string; text?: string }>)
+      : [];
+    const image =
+      req.body?.image && typeof req.body.image === 'object' && typeof req.body.image.data === 'string'
+        ? {
+            mimeType: String(req.body.image.mimeType || 'image/jpeg'),
+            data: String(req.body.image.data),
+          }
+        : undefined;
+
+    if (!prompt && !image) {
+      res.status(400).json({
+        ok: false,
+        error: 'Please provide a question or attach an image.',
+        code: 'INVALID_REQUEST',
+        retryable: false,
+      });
+      return;
+    }
+
+    try {
+      const result = await aiEngine.generateResponse({
+        uid,
+        mode,
+        prompt,
+        language,
+        history,
+        requestedProvider,
+        webSearch,
+        image,
+      });
+      res.status(200).json({
+        ok: true,
+        text: result.text,
+        model: result.model,
+        provider: result.provider,
+        taskKind: result.taskKind,
+        ttftMs: result.ttftMs,
+        latencyMs: result.latencyMs,
+        citations: result.citations,
+        webSearchUsed: result.webSearchUsed,
+        webSearchVerified: result.webSearchVerified,
+        webSearchNote: result.webSearchNote,
+        cached: result.cached,
+        failoverChain: result.failoverChain,
+        estimatedCostUsd: result.estimatedCostUsd,
+        userUsage: result.userUsage,
+      });
+    } catch (error) {
+      const e = error as NormalizedAiError & Error & { failoverChain?: string[] };
+      const status = typeof e.status === 'number' && e.status >= 400 && e.status <= 599 ? e.status : 500;
+      res.status(status).json({
+        ok: false,
+        error: e.message || 'Unable to complete the AI request. Please try again.',
+        code: e.code || 'INTERNAL_ERROR',
+        status,
+        retryable: e.retryable ?? status >= 500,
+        failoverChain: e.failoverChain || [],
+      });
+    }
+  };
+
+  app.post('/api/ai/gimini', requireAuth, handleGeminiRequest);
+  app.post('/api/ai/gemini', requireAuth, handleGeminiRequest);
+
+  app.get('/api/ai/knowledge', requireAuth, (_req: AuthedRequest, res: Response) => {
+    res.status(200).json({ ok: true, entries: aiEngine.getKnowledgeBase() });
+  });
+
+  app.put('/api/ai/knowledge', requireAuth, requireAdmin, (req: AuthedRequest, res: Response) => {
+    const entries = req.body?.entries;
+    if (!Array.isArray(entries)) {
+      res.status(400).json({ ok: false, error: 'entries must be an array.', code: 'INVALID_REQUEST' });
+      return;
+    }
+    const updated = aiEngine.updateKnowledgeBase(
+      entries as AiKnowledgeEntry[],
+      req.user?.email || ADMIN_EMAIL
+    );
+    res.status(200).json({ ok: true, entries: updated });
+  });
+
+  app.post('/api/ai/provider', requireAuth, requireAdmin, (req: AuthedRequest, res: Response) => {
+    const provider = String(req.body?.provider || '').toLowerCase() as AiProviderId;
+    if (!ORDERED_PROVIDERS.includes(provider)) {
+      res.status(400).json({
+        ok: false,
+        error: `Unsupported provider. Expected one of: ${ORDERED_PROVIDERS.join(', ')}.`,
+        code: 'INVALID_REQUEST',
+      });
+      return;
+    }
+    const info = aiEngine.switchProvider(provider);
+    res.status(200).json({
+      ok: true,
+      ...info,
+      snapshot: aiEngine.getStatusSnapshot(req.user?.uid),
+    });
+  });
+
+  app.post('/api/ai/simulate', requireAuth, requireAdmin, async (req: AuthedRequest, res: Response) => {
+    const prompt = String(req.body?.prompt || 'Say hello in one sentence.').trim();
+    const simulateFailures = req.body?.simulateFailures;
+    const disableFallback = req.body?.disableFallback === true;
+    try {
+      const result = await aiEngine.generateResponse({
+        uid: req.user?.uid || 'admin-sim',
+        mode: 'chat',
+        prompt,
+        requestedProvider: typeof req.body?.provider === 'string' ? req.body.provider : 'auto',
+        webSearch: 'off',
+        simulateFailures: typeof simulateFailures === 'object' && simulateFailures !== null ? simulateFailures : undefined,
+        disableFallback,
+      });
+      res.status(200).json({ ok: true, result });
+    } catch (error) {
+      const e = error as NormalizedAiError & Error & { failoverChain?: string[] };
+      const status = typeof e.status === 'number' && e.status >= 400 && e.status <= 599 ? e.status : 500;
+      res.status(status).json({
+        ok: false,
+        error: e.message,
+        code: e.code || 'SIMULATION_ERROR',
+        status,
+        retryable: e.retryable ?? false,
+        failoverChain: e.failoverChain || [],
+      });
+    }
+  });
+
+  // ==================== SPORTS UNIVERSE — REAL PUBLIC ESPN SPORTS API PROXY ====================
+  // Zero fabricated scores: every match, standing, and headline comes live from ESPN public JSON endpoints.
+  const SPORTS_FEED_MAP: Record<string, { espnPath: string; label: string; sport: string }> = {
+    'eng.1': { espnPath: 'soccer/eng.1', label: 'English Premier League', sport: 'football' },
+    'esp.1': { espnPath: 'soccer/esp.1', label: 'La Liga', sport: 'football' },
+    'ita.1': { espnPath: 'soccer/ita.1', label: 'Serie A', sport: 'football' },
+    'ger.1': { espnPath: 'soccer/ger.1', label: 'Bundesliga', sport: 'football' },
+    'uefa.champions': { espnPath: 'soccer/uefa.champions', label: 'UEFA Champions League', sport: 'football' },
+    nba: { espnPath: 'basketball/nba', label: 'NBA', sport: 'basketball' },
+    wnba: { espnPath: 'basketball/wnba', label: 'WNBA', sport: 'basketball' },
+    atp: { espnPath: 'tennis/atp', label: 'ATP Tour', sport: 'tennis' },
+    wta: { espnPath: 'tennis/wta', label: 'WTA Tour', sport: 'tennis' },
+    cricket: { espnPath: 'cricket/8676', label: 'International Cricket', sport: 'cricket' },
+    ipl: { espnPath: 'cricket/8048', label: 'Indian Premier League', sport: 'cricket' },
+    volleyball: { espnPath: 'volleyball/womens-college-volleyball', label: 'NCAA Volleyball', sport: 'volleyball' },
+  };
+
+  const DEFAULT_LEAGUE_BY_SPORT: Record<string, string> = {
+    football: 'eng.1',
+    basketball: 'nba',
+    cricket: 'cricket',
+    tennis: 'atp',
+    volleyball: 'volleyball',
+  };
+
+  const sportsCache = new Map<string, { expiresAt: number; payload: unknown }>();
+  const SPORTS_CACHE_TTL_MS = 30_000;
+
+  interface EspnEvent {
+    id?: string;
+    name?: string;
+    shortName?: string;
+    date?: string;
+    status?: {
+      displayClock?: string;
+      period?: number;
+      type?: { state?: string; shortDetail?: string; detail?: string; completed?: boolean };
+    };
+    competitions?: Array<{
+      venue?: { fullName?: string; address?: { city?: string } };
+      competitors?: Array<{
+        homeAway?: string;
+        winner?: boolean;
+        score?: string;
+        records?: Array<{ summary?: string }>;
+        team?: { displayName?: string; shortDisplayName?: string; abbreviation?: string; logo?: string };
+        athlete?: { displayName?: string; shortName?: string };
+      }>;
+      details?: Array<{
+        clock?: { displayValue?: string };
+        type?: { text?: string };
+        team?: { id?: string; displayName?: string; abbreviation?: string };
+        athletesInvolved?: Array<{ displayName?: string }>;
+        scoringPlay?: boolean;
+      }>;
+    }>;
+  }
+
+  async function fetchScoreboardData(leagueKey: string) {
+    const feed = SPORTS_FEED_MAP[leagueKey] || SPORTS_FEED_MAP['eng.1'];
+    const cacheKey = `sb:${leagueKey}`;
+    const cached = sportsCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      return cached.payload as {
+        ok: boolean;
+        sport: string;
+        league: string;
+        leagueName: string;
+        source: string;
+        fetchedAt: number;
+        unavailable?: boolean;
+        notice?: string;
+        matches: Array<{
+          id: string;
+          name: string;
+          shortName: string;
+          date: string;
+          status: 'pre' | 'in' | 'post';
+          statusDetail: string;
+          clock: string;
+          venue: string;
+          home: { name: string; abbr: string; logo: string; score: number | null; scoreText: string; winner: boolean; record: string };
+          away: { name: string; abbr: string; logo: string; score: number | null; scoreText: string; winner: boolean; record: string };
+          events: Array<{ clock: string; type: string; player: string; scoringPlay: boolean }>;
+        }>;
+      };
+    }
+
+    const url = `https://site.api.espn.com/apis/site/v2/sports/${feed.espnPath}/scoreboard`;
+    const upstream = await fetch(url, {
+      headers: { Accept: 'application/json', 'User-Agent': 'NEXORA-Sports/2040' },
+      signal: AbortSignal.timeout(8000),
+    });
+
+    if (!upstream.ok) {
+      return {
+        ok: true,
+        sport: feed.sport,
+        league: leagueKey,
+        leagueName: feed.label,
+        source: 'ESPN Public Sports API',
+        fetchedAt: Date.now(),
+        unavailable: true,
+        notice: `Live feed returned HTTP ${upstream.status}. Official data is currently unavailable for ${feed.label}.`,
+        matches: [],
+      };
+    }
+
+    const raw = (await upstream.json()) as {
+      leagues?: Array<{ name?: string }>;
+      events?: EspnEvent[];
+    };
+
+    const leagueName = raw.leagues?.[0]?.name || feed.label;
+    const matches = (raw.events || []).slice(0, 30).map((ev) => {
+      const comp = ev.competitions?.[0];
+      const competitors = comp?.competitors || [];
+      const homeRaw = competitors.find((c) => c.homeAway === 'home') || competitors[0];
+      const awayRaw = competitors.find((c) => c.homeAway === 'away') || competitors[1];
+      const stateRaw = ev.status?.type?.state || 'pre';
+      const status: 'pre' | 'in' | 'post' =
+        stateRaw === 'in' ? 'in' : stateRaw === 'post' || ev.status?.type?.completed ? 'post' : 'pre';
+
+      const parseScore = (s?: string): number | null => {
+        if (s === undefined || s === null || s === '') return null;
+        const n = Number(s);
+        return Number.isFinite(n) ? n : null;
+      };
+
+      const events = (comp?.details || []).slice(0, 15).map((d) => ({
+        clock: String(d.clock?.displayValue || ''),
+        type: String(d.type?.text || 'Event'),
+        player: String(d.athletesInvolved?.[0]?.displayName || d.team?.abbreviation || ''),
+        scoringPlay: Boolean(d.scoringPlay),
+      }));
+
+      return {
+        id: String(ev.id || `${leagueKey}_${ev.date || Date.now()}`),
+        name: String(ev.name || 'Match'),
+        shortName: String(ev.shortName || ev.name || 'Match'),
+        date: String(ev.date || ''),
+        status,
+        statusDetail: String(ev.status?.type?.shortDetail || ev.status?.type?.detail || status),
+        clock: String(ev.status?.displayClock || ''),
+        venue: [comp?.venue?.fullName, comp?.venue?.address?.city].filter(Boolean).join(', '),
+        home: {
+          name: String(homeRaw?.team?.displayName || homeRaw?.athlete?.displayName || 'Home'),
+          abbr: String(homeRaw?.team?.abbreviation || homeRaw?.athlete?.shortName || 'HOM').slice(0, 8),
+          logo: String(homeRaw?.team?.logo || ''),
+          score: status === 'pre' ? null : parseScore(homeRaw?.score),
+          scoreText: status === 'pre' ? '' : String(homeRaw?.score ?? ''),
+          winner: Boolean(homeRaw?.winner),
+          record: String(homeRaw?.records?.[0]?.summary || ''),
+        },
+        away: {
+          name: String(awayRaw?.team?.displayName || awayRaw?.athlete?.displayName || 'Away'),
+          abbr: String(awayRaw?.team?.abbreviation || awayRaw?.athlete?.shortName || 'AWY').slice(0, 8),
+          logo: String(awayRaw?.team?.logo || ''),
+          score: status === 'pre' ? null : parseScore(awayRaw?.score),
+          scoreText: status === 'pre' ? '' : String(awayRaw?.score ?? ''),
+          winner: Boolean(awayRaw?.winner),
+          record: String(awayRaw?.records?.[0]?.summary || ''),
+        },
+        events,
+      };
+    });
+
+    const payload = {
+      ok: true,
+      sport: feed.sport,
+      league: leagueKey,
+      leagueName,
+      source: 'ESPN Public Sports API',
+      fetchedAt: Date.now(),
+      unavailable: false,
+      notice: matches.length === 0 ? `No scheduled or active fixtures right now for ${leagueName}.` : undefined,
+      matches,
+    };
+    sportsCache.set(cacheKey, { expiresAt: Date.now() + SPORTS_CACHE_TTL_MS, payload });
+    return payload;
+  }
+
+  app.get('/api/sports/scoreboard', requireAuth, async (req: AuthedRequest, res: Response) => {
+    const sport = String(req.query.sport || 'football').toLowerCase();
+    const requestedLeague = String(req.query.league || '').toLowerCase();
+    const leagueKey =
+      requestedLeague && SPORTS_FEED_MAP[requestedLeague]
+        ? requestedLeague
+        : DEFAULT_LEAGUE_BY_SPORT[sport] || 'eng.1';
+    try {
+      const data = await fetchScoreboardData(leagueKey);
+      res.json(data);
+    } catch (error) {
+      res.status(502).json({
+        ok: false,
+        error: error instanceof Error ? error.message : 'Unable to reach live sports provider.',
+        code: 'SPORTS_FEED_UNAVAILABLE',
+        status: 502,
+        retryable: true,
+      });
+    }
+  });
+
+  app.get('/api/sports/news', requireAuth, async (req: AuthedRequest, res: Response) => {
+    const sport = String(req.query.sport || 'football').toLowerCase();
+    const leagueKey = DEFAULT_LEAGUE_BY_SPORT[sport] || 'eng.1';
+    const feed = SPORTS_FEED_MAP[leagueKey] || SPORTS_FEED_MAP['eng.1'];
+    const cacheKey = `news:${leagueKey}`;
+    const cached = sportsCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      res.json(cached.payload);
+      return;
+    }
+
+    try {
+      const url = `https://site.api.espn.com/apis/site/v2/sports/${feed.espnPath}/news?limit=12`;
+      const upstream = await fetch(url, {
+        headers: { Accept: 'application/json', 'User-Agent': 'NEXORA-Sports/2040' },
+        signal: AbortSignal.timeout(8000),
+      });
+      if (!upstream.ok) {
+        res.json({
+          ok: true,
+          sport: feed.sport,
+          source: 'ESPN Public Sports API',
+          fetchedAt: Date.now(),
+          articles: [],
+          notice: `News feed returned HTTP ${upstream.status}.`,
+        });
+        return;
+      }
+      const raw = (await upstream.json()) as {
+        articles?: Array<{
+          headline?: string;
+          description?: string;
+          published?: string;
+          links?: { web?: { href?: string } };
+          images?: Array<{ url?: string }>;
+          byline?: string;
+        }>;
+      };
+      const articles = (raw.articles || []).map((a) => ({
+        headline: String(a.headline || ''),
+        description: String(a.description || ''),
+        published: String(a.published || ''),
+        link: String(a.links?.web?.href || ''),
+        image: String(a.images?.[0]?.url || ''),
+        byline: String(a.byline || 'ESPN'),
+      })).filter((a) => a.headline.length > 0);
+
+      const payload = {
+        ok: true,
+        sport: feed.sport,
+        leagueName: feed.label,
+        source: 'ESPN Public Sports API',
+        fetchedAt: Date.now(),
+        articles,
+      };
+      sportsCache.set(cacheKey, { expiresAt: Date.now() + 60_000, payload });
+      res.json(payload);
+    } catch (error) {
+      res.status(502).json({
+        ok: false,
+        error: error instanceof Error ? error.message : 'Unable to fetch sports news.',
+        code: 'SPORTS_NEWS_UNAVAILABLE',
+        status: 502,
+        retryable: true,
+      });
+    }
+  });
+
+  app.get('/api/sports/standings', requireAuth, async (req: AuthedRequest, res: Response) => {
+    const leagueKey = String(req.query.league || 'eng.1').toLowerCase();
+    const feed = SPORTS_FEED_MAP[leagueKey] || SPORTS_FEED_MAP['eng.1'];
+    const cacheKey = `standings:${leagueKey}`;
+    const cached = sportsCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      res.json(cached.payload);
+      return;
+    }
+
+    try {
+      const url = `https://site.web.api.espn.com/apis/v2/sports/${feed.espnPath}/standings`;
+      const upstream = await fetch(url, {
+        headers: { Accept: 'application/json', 'User-Agent': 'NEXORA-Sports/2040' },
+        signal: AbortSignal.timeout(8000),
+      });
+      if (!upstream.ok) {
+        res.json({
+          ok: true,
+          league: leagueKey,
+          leagueName: feed.label,
+          source: 'ESPN Public Sports API',
+          fetchedAt: Date.now(),
+          rows: [],
+          notice: `Standings are currently unavailable for ${feed.label}.`,
+        });
+        return;
+      }
+      const raw = (await upstream.json()) as {
+        children?: Array<{
+          name?: string;
+          standings?: {
+            entries?: Array<{
+              team?: { displayName?: string; abbreviation?: string; logos?: Array<{ href?: string }> };
+              stats?: Array<{ name?: string; displayValue?: string; value?: number }>;
+            }>;
+          };
+        }>;
+      };
+      const entries = raw.children?.[0]?.standings?.entries || [];
+      const rows = entries.slice(0, 24).map((e, idx) => {
+        const statMap = new Map((e.stats || []).map((s) => [s.name || '', s.displayValue || String(s.value ?? '')]));
+        return {
+          rank: Number(statMap.get('rank') || idx + 1),
+          team: String(e.team?.displayName || 'Team'),
+          abbr: String(e.team?.abbreviation || ''),
+          logo: String(e.team?.logos?.[0]?.href || ''),
+          played: statMap.get('gamesPlayed') || statMap.get('wins') || '-',
+          wins: statMap.get('wins') || '-',
+          draws: statMap.get('ties') || '-',
+          losses: statMap.get('losses') || '-',
+          diff: statMap.get('pointDifferential') || statMap.get('differential') || '-',
+          points: statMap.get('points') || statMap.get('winPercent') || '-',
+        };
+      });
+      const payload = {
+        ok: true,
+        league: leagueKey,
+        leagueName: raw.children?.[0]?.name || feed.label,
+        source: 'ESPN Public Sports API',
+        fetchedAt: Date.now(),
+        rows,
+      };
+      sportsCache.set(cacheKey, { expiresAt: Date.now() + 120_000, payload });
+      res.json(payload);
+    } catch (error) {
+      res.status(502).json({
+        ok: false,
+        error: error instanceof Error ? error.message : 'Unable to fetch standings.',
+        code: 'STANDINGS_UNAVAILABLE',
+        status: 502,
+        retryable: true,
+      });
+    }
+  });
+
+  // Server-verified non-monetary prediction point calculator (uses official completed ESPN result)
+  app.post('/api/sports/verify-prediction', requireAuth, async (req: AuthedRequest, res: Response) => {
+    const leagueKey = String(req.body?.league || 'eng.1').toLowerCase();
+    const matchId = String(req.body?.matchId || '').trim();
+    const predictedWinner = String(req.body?.predictedWinner || '');
+    const predHome =
+      typeof req.body?.predictedHomeScore === 'number' ? Math.round(req.body.predictedHomeScore) : null;
+    const predAway =
+      typeof req.body?.predictedAwayScore === 'number' ? Math.round(req.body.predictedAwayScore) : null;
+    const predFirstGoal = String(req.body?.predictedFirstGoalTeam || 'none');
+
+    if (!matchId || !['home', 'away', 'draw'].includes(predictedWinner)) {
+      res.status(400).json({ ok: false, error: 'Valid matchId and predictedWinner are required.', code: 'BAD_REQUEST', status: 400 });
+      return;
+    }
+
+    try {
+      const sb = await fetchScoreboardData(leagueKey);
+      const match = sb.matches.find((m) => m.id === matchId);
+      if (!match) {
+        res.status(404).json({
+          ok: false,
+          error: 'Match is not on the current official scoreboard yet. Check again after the match appears in official results.',
+          code: 'MATCH_NOT_FOUND',
+          status: 404,
+        });
+        return;
+      }
+      if (match.status !== 'post' || match.home.score === null || match.away.score === null) {
+        res.status(409).json({
+          ok: false,
+          error: `Match has not finished yet (${match.statusDetail}). Points are only calculated after verified official results.`,
+          code: 'MATCH_NOT_FINAL',
+          status: 409,
+        });
+        return;
+      }
+
+      const actualHome = match.home.score;
+      const actualAway = match.away.score;
+      const actualWinner: 'home' | 'away' | 'draw' =
+        actualHome > actualAway ? 'home' : actualAway > actualHome ? 'away' : 'draw';
+
+      let points = 0;
+      const parts: string[] = [];
+
+      if (predictedWinner === actualWinner) {
+        points += 10;
+        parts.push(actualWinner === 'draw' ? 'Correct draw (+10)' : 'Correct winner (+10)');
+      }
+      if (predHome !== null && predAway !== null) {
+        if (predHome === actualHome && predAway === actualAway) {
+          points += 25;
+          parts.push('Exact score (+25)');
+        } else if (predHome - predAway === actualHome - actualAway) {
+          points += 5;
+          parts.push('Correct goal diff (+5)');
+        }
+      }
+      if (predFirstGoal === 'home' || predFirstGoal === 'away') {
+        const firstScoring = match.events.find((e) => e.scoringPlay);
+        if (firstScoring) {
+          const teamText = `${firstScoring.player}`.toLowerCase();
+          if (
+            (predFirstGoal === 'home' && teamText.includes(match.home.abbr.toLowerCase())) ||
+            (predFirstGoal === 'away' && teamText.includes(match.away.abbr.toLowerCase()))
+          ) {
+            points += 5;
+            parts.push('First goal team (+5)');
+          }
+        }
+      }
+
+      res.json({
+        ok: true,
+        verified: true,
+        matchId,
+        actualHomeScore: actualHome,
+        actualAwayScore: actualAway,
+        pointsAwarded: Math.max(0, points), // Never negative
+        breakdown: parts.length > 0 ? parts.join(' · ') : 'No points earned (0 — no penalty)',
+        verifiedAt: Date.now(),
+      });
+    } catch (error) {
+      res.status(502).json({
+        ok: false,
+        error: error instanceof Error ? error.message : 'Could not verify official result.',
+        code: 'VERIFY_FAILED',
+        status: 502,
+      });
+    }
+  });
+
+  // Ensure unmatched /api/* routes ALWAYS return JSON (never HTML index.html)
+  app.use('/api', (req: Request, res: Response) => {
+    res.status(404).json({
+      ok: false,
+      error: `API endpoint not found: ${req.method} ${req.originalUrl}`,
+      code: 'NOT_FOUND',
+      status: 404,
+      retryable: false,
+    });
+  });
+
+  // Express JSON error handler for malformed JSON bodies or middleware errors on /api/*
+  app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
+    if (!req.originalUrl.startsWith('/api')) {
+      next(err);
+      return;
+    }
+    const e = err as { status?: number; type?: string; message?: string } | null;
+    if (e?.type === 'entity.parse.failed' || e?.status === 400) {
+      res.status(400).json({
+        ok: false,
+        error: 'Malformed JSON in request body.',
+        code: 'INVALID_JSON',
+        status: 400,
+        retryable: false,
+      });
+      return;
+    }
+    res.status(e?.status && e.status >= 400 && e.status < 600 ? e.status : 500).json({
+      ok: false,
+      error: e?.message || 'Unexpected server error.',
+      code: 'SERVER_ERROR',
+      status: e?.status || 500,
+      retryable: true,
+    });
+  });
+
+  // WebSocket Server for Real-Time Presence, Typing, Live Rooms & WebRTC Call Signaling
+  const wss = new WebSocketServer({ server, path: '/ws' });
+  const liveRooms = new Map<string, Map<WebSocket, string>>();
+
+  const broadcastRoomMembers = (roomId: string) => {
+    const map = liveRooms.get(roomId);
+    const memberUids = map ? Array.from(new Set(map.values())) : [];
+    const packet = JSON.stringify({ type: 'room:members', roomId, memberUids, count: memberUids.length });
+    if (!map) return;
+    for (const sock of map.keys()) {
+      if (sock.readyState === WebSocket.OPEN) {
+        sock.send(packet);
+      }
+    }
+  };
+
+  wss.on('connection', (ws: WebSocket) => {
+    let authedUid: string | null = null;
+    const joinedRooms = new Set<string>();
+
+    ws.on('message', async (raw) => {
+      try {
+        const msg = JSON.parse(raw.toString()) as Record<string, unknown>;
+        const type = String(msg.type || '');
+
+        if (type === 'auth') {
+          const token = String(msg.token || '');
+          if (!token) {
+            ws.send(JSON.stringify({ type: 'auth:error', error: 'Missing token' }));
+            return;
+          }
+          try {
+            const user = await verifyFirebaseToken(token);
+            authedUid = user.uid;
+            if (msg.hideActivity === true) {
+              hiddenPresenceUids.add(authedUid);
+            } else {
+              hiddenPresenceUids.delete(authedUid);
+            }
+            if (!userSockets.has(authedUid)) {
+              userSockets.set(authedUid, new Set());
+            }
+            userSockets.get(authedUid)!.add(ws);
+            ws.send(
+              JSON.stringify({
+                type: 'auth:ok',
+                uid: authedUid,
+                onlineUids: getPublicOnlineUids(),
+                lastSeen: getPublicLastSeen(),
+              })
+            );
+            broadcastPresence();
+          } catch {
+            ws.send(JSON.stringify({ type: 'auth:error', error: 'Invalid token' }));
+            ws.close(4001, 'Unauthorized');
+          }
+          return;
+        }
+
+        if (!authedUid) return;
+
+        if (type === 'presence:visibility') {
+          if (msg.hideActivity === true) {
+            hiddenPresenceUids.add(authedUid);
+          } else {
+            hiddenPresenceUids.delete(authedUid);
+          }
+          broadcastPresence();
+          return;
+        }
+
+        if (type === 'typing') {
+          const targetUids = Array.isArray(msg.targetUids) ? msg.targetUids : [];
+          for (const target of targetUids) {
+            if (typeof target === 'string' && target !== authedUid) {
+              sendToUser(target, {
+                type: 'typing',
+                conversationId: String(msg.conversationId || ''),
+                fromUid: authedUid,
+                isTyping: Boolean(msg.isTyping),
+              });
+            }
+          }
+          return;
+        }
+
+        // Real-time Live Room presence & state synchronization
+        if (type === 'room:join') {
+          const roomId = String(msg.roomId || '').trim().slice(0, 120);
+          if (!roomId || !/^[a-zA-Z0-9_:\-]+$/.test(roomId)) return;
+          if (!liveRooms.has(roomId)) liveRooms.set(roomId, new Map());
+          liveRooms.get(roomId)!.set(ws, authedUid);
+          joinedRooms.add(roomId);
+          broadcastRoomMembers(roomId);
+          return;
+        }
+
+        if (type === 'room:leave') {
+          const roomId = String(msg.roomId || '').trim().slice(0, 120);
+          const map = liveRooms.get(roomId);
+          if (map) {
+            map.delete(ws);
+            if (map.size === 0) liveRooms.delete(roomId);
+          }
+          joinedRooms.delete(roomId);
+          broadcastRoomMembers(roomId);
+          return;
+        }
+
+        if (type === 'room:sync') {
+          const roomId = String(msg.roomId || '').trim().slice(0, 120);
+          const map = liveRooms.get(roomId);
+          if (!map || !joinedRooms.has(roomId)) return;
+          const packet = JSON.stringify({
+            type: 'room:sync',
+            roomId,
+            fromUid: authedUid,
+            payload: msg.payload ?? {},
+            ts: Date.now(),
+          });
+          for (const sock of map.keys()) {
+            if (sock !== ws && sock.readyState === WebSocket.OPEN) {
+              sock.send(packet);
+            }
+          }
+          return;
+        }
+
+        // WebRTC Call Signaling relay (1:1 audio & video)
+        if (
+          type === 'call:ring' ||
+          type === 'call:accept' ||
+          type === 'call:decline' ||
+          type === 'call:offer' ||
+          type === 'call:answer' ||
+          type === 'call:ice' ||
+          type === 'call:end' ||
+          type === 'call:upgrade-video'
+        ) {
+          const toUid = String(msg.toUid || '');
+          if (!toUid || toUid === authedUid) return;
+          const delivered = sendToUser(toUid, {
+            ...msg,
+            fromUid: authedUid,
+          });
+          if (type === 'call:ring' && !delivered) {
+            ws.send(
+              JSON.stringify({
+                type: 'call:unavailable',
+                callId: String(msg.callId || ''),
+                toUid,
+              })
+            );
+          }
+          return;
+        }
+
+        if (type === 'ping') {
+          ws.send(JSON.stringify({ type: 'pong', ts: Date.now() }));
+        }
+      } catch {
+        // Ignore malformed packets
+      }
+    });
+
+    ws.on('close', () => {
+      for (const roomId of joinedRooms) {
+        const map = liveRooms.get(roomId);
+        if (map) {
+          map.delete(ws);
+          if (map.size === 0) liveRooms.delete(roomId);
+          broadcastRoomMembers(roomId);
+        }
+      }
+      joinedRooms.clear();
+
+      if (!authedUid) return;
+      const set = userSockets.get(authedUid);
+      if (set) {
+        set.delete(ws);
+        if (set.size === 0) {
+          userSockets.delete(authedUid);
+          lastSeenMap.set(authedUid, Date.now());
+          broadcastPresence();
+        }
+      }
+    });
+  });
+
+  // Mount Vite in dev or serve static dist in production
+  if (process.env.NODE_ENV !== 'production') {
+    const vite = await createViteServer({
+      server: { middlewareMode: true, hmr: false },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(process.cwd(), 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req: Request, res: Response) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  server.listen(PORT, '0.0.0.0', () => {
+    console.log(`NEXORA server running on http://0.0.0.0:${PORT}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start NEXORA server:', err);
+  process.exit(1);
+});
