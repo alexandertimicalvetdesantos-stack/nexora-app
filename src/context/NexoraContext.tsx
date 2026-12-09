@@ -1,9 +1,24 @@
 import React, { createContext, useContext, useEffect, useMemo, useRef, useState, useCallback } from 'react';
-import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
+import {
+  createUserWithEmailAndPassword,
+  EmailAuthProvider,
+  onAuthStateChanged,
+  reauthenticateWithCredential,
+  reload,
+  sendEmailVerification,
+  sendPasswordResetEmail,
+  signInWithEmailAndPassword,
+  signInWithPopup,
+  signOut,
+  updatePassword,
+  updateProfile,
+  type User,
+} from 'firebase/auth';
 import {
   collection,
   doc,
   getDoc,
+  getDocs,
   setDoc,
   updateDoc,
   deleteDoc,
@@ -22,9 +37,12 @@ import {
   googleProvider,
   friendshipDocId,
   directConversationId,
+  formatFirestoreError,
   handleFirestoreError,
+  subscribeFirestoreErrors,
   OperationType,
 } from '../lib/firebase';
+import { playNexoraSound } from '../lib/soundEffects';
 import {
   ADMIN_EMAIL,
   type Profile,
@@ -62,6 +80,12 @@ interface NexoraContextValue {
   authReady: boolean;
   isAdmin: boolean;
   myProfile: Profile | null;
+  profileStatus: 'loading' | 'ready' | 'missing' | 'error';
+  profileError: string | null;
+  firestorePermissionError: string | null;
+  ensureMyProfile: () => Promise<Profile | null>;
+  saveMyProfilePatch: (patch: Partial<Profile>) => Promise<Profile>;
+  retryFirestore: () => Promise<Profile | null>;
   myPrivate: UserPrivate | null;
   profilesMap: Record<string, Profile>;
   profilesList: Profile[];
@@ -82,7 +106,27 @@ interface NexoraContextValue {
   toast: { id: number; text: string; tone?: 'info' | 'success' | 'error' } | null;
   showToast: (text: string, tone?: 'info' | 'success' | 'error') => void;
   // Auth
+  emailVerified: boolean;
   signInWithGoogle: () => Promise<void>;
+  signInWithEmail: (email: string, password: string) => Promise<void>;
+  signUpWithEmail: (params: {
+    email: string;
+    password: string;
+    displayName: string;
+    username: string;
+  }) => Promise<{ verificationSent: boolean }>;
+  sendPasswordReset: (email: string) => Promise<void>;
+  resendVerificationEmail: () => Promise<void>;
+  refreshAuthUser: () => Promise<boolean>;
+  changePassword: (currentPassword: string, newPassword: string) => Promise<void>;
+  checkUsernameAvailable: (username: string) => Promise<{
+    available: boolean;
+    normalized: string;
+    reason?: string;
+    unchecked?: boolean;
+  }>;
+  setPendingSignupProfile: (data: { displayName?: string; username?: string } | null) => void;
+  updatePrivateAccount: (isPrivate: boolean) => Promise<void>;
   logout: () => Promise<void>;
   // Presence & Typing
   sendTyping: (conversationId: string, targetUids: string[], isTyping: boolean) => void;
@@ -140,7 +184,17 @@ function sanitizeUsername(raw: string, uid: string): string {
 
 export function NexoraProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
+  const [emailVerified, setEmailVerified] = useState(false);
   const [authReady, setAuthReady] = useState(false);
+  const pendingProfileRef = useRef<{ displayName?: string; username?: string } | null>(null);
+  const provisioningUidRef = useRef<string | null>(null);
+  const provisioningPromiseRef = useRef<{ uid: string; promise: Promise<Profile | null> } | null>(null);
+  const [, setAuthTick] = useState(0);
+  const [ownProfile, setOwnProfile] = useState<Profile | null>(null);
+  const [profileStatus, setProfileStatus] = useState<'loading' | 'ready' | 'missing' | 'error'>('loading');
+  const [profileError, setProfileError] = useState<string | null>(null);
+  const [firestorePermissionError, setFirestorePermissionError] = useState<string | null>(null);
+  const [firestoreEpoch, setFirestoreEpoch] = useState(0);
   const [myPrivate, setMyPrivate] = useState<UserPrivate | null>(null);
   const [profilesList, setProfilesList] = useState<Profile[]>([]);
   const [friendships, setFriendships] = useState<FriendshipDoc[]>([]);
@@ -207,14 +261,26 @@ export function NexoraProvider({ children }: { children: React.ReactNode }) {
     }
   }, [darkMode]);
 
-  // Apply accessibility font size & reduced motion from private settings
+  // Apply accessibility font size, reduced motion & high contrast from private settings
   useEffect(() => {
     const root = document.documentElement;
     root.classList.toggle('reduced-motion', Boolean(myPrivate?.reducedMotion));
+    root.classList.toggle('high-contrast', Boolean(myPrivate?.highContrast));
     if (myPrivate?.fontSize === 'sm') root.style.fontSize = '14px';
     else if (myPrivate?.fontSize === 'lg') root.style.fontSize = '18px';
     else root.style.fontSize = '16px';
-  }, [myPrivate?.reducedMotion, myPrivate?.fontSize]);
+  }, [myPrivate?.reducedMotion, myPrivate?.highContrast, myPrivate?.fontSize]);
+
+  const notifSoundPrefsRef = useRef({
+    enabled: true,
+    quiet: false,
+    tone: 'chime' as NonNullable<UserPrivate['notificationTone']>,
+  });
+  notifSoundPrefsRef.current = {
+    enabled: myPrivate?.notificationSound !== false,
+    quiet: Boolean(myPrivate?.quietMode),
+    tone: myPrivate?.notificationTone || 'chime',
+  };
 
   // Real session screen-time tracker (Digital Wellbeing)
   useEffect(() => {
@@ -227,24 +293,202 @@ export function NexoraProvider({ children }: { children: React.ReactNode }) {
     return () => window.clearInterval(timer);
   }, [user]);
 
-  // Firebase Auth listener + auto-provision profile & private record
+  // Subscribe to global non-crashing Firestore error bus
   useEffect(() => {
-    const unsub = onAuthStateChanged(auth, async (fbUser) => {
-      setUser(fbUser);
-      if (fbUser) {
+    return subscribeFirestoreErrors((info) => {
+      if (info.isPermissionDenied) {
+        setFirestorePermissionError(info.error);
+      }
+    });
+  }, []);
+
+  const readCachedProfile = useCallback((targetUid: string): Profile | null => {
+    try {
+      const raw = localStorage.getItem(`nexora_profile_cache_${targetUid}`);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as Profile;
+      return parsed && parsed.uid === targetUid ? parsed : null;
+    } catch {
+      return null;
+    }
+  }, []);
+
+  const writeCachedProfile = useCallback((p: Profile) => {
+    try {
+      localStorage.setItem(
+        `nexora_profile_cache_${p.uid}`,
+        JSON.stringify({
+          uid: p.uid,
+          username: p.username,
+          displayName: p.displayName,
+          bio: p.bio || '',
+          education: p.education || '',
+          workplace: p.workplace || '',
+          hometown: p.hometown || '',
+          interests: Array.isArray(p.interests) ? p.interests : [],
+          location: p.location || '',
+          website: p.website || '',
+          socialLinks: p.socialLinks || {},
+          photoURL: p.photoURL || '',
+          coverURL: p.coverURL || '',
+          isPrivate: Boolean(p.isPrivate),
+          isVerified: Boolean(p.isVerified),
+          theme: p.theme || 'purple',
+          visibility: p.visibility || (p.isPrivate ? 'friends' : 'public'),
+          friendsListPrivacy: p.friendsListPrivacy || 'public',
+          activityVisibility: p.activityVisibility || 'friends',
+          pinnedPostId: p.pinnedPostId || '',
+          featuredPostIds: Array.isArray(p.featuredPostIds) ? p.featuredPostIds : [],
+          highlights: Array.isArray(p.highlights) ? p.highlights : [],
+          profileFrame: p.profileFrame || 'none',
+          profileTrack: p.profileTrack || null,
+          friendsCount: typeof p.friendsCount === 'number' ? p.friendsCount : 0,
+          hideActivityStatus: Boolean(p.hideActivityStatus),
+        })
+      );
+    } catch {
+      // ignore storage quota errors
+    }
+  }, []);
+
+  const withTimeout = <T,>(promise: Promise<T>, ms: number, label: string): Promise<T> =>
+    new Promise<T>((resolve, reject) => {
+      const id = window.setTimeout(
+        () => reject(new Error(`${label} timed out because the client is offline or Firestore is unreachable.`)),
+        ms
+      );
+      promise.then(
+        (val) => {
+          window.clearTimeout(id);
+          resolve(val);
+        },
+        (err) => {
+          window.clearTimeout(id);
+          reject(err);
+        }
+      );
+    });
+
+  const provisionUserRecord = useCallback(
+    async (fbUser: User): Promise<Profile | null> => {
+      if (provisioningPromiseRef.current?.uid === fbUser.uid) {
+        return provisioningPromiseRef.current.promise;
+      }
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        setProfileError('You are currently offline. Reconnect to the internet and tap Retry.');
+        setProfileStatus((prev) => (prev === 'ready' ? 'ready' : 'error'));
+        return null;
+      }
+
+      const run = async (): Promise<Profile | null> => {
+        provisioningUidRef.current = fbUser.uid;
         try {
+          const pending = pendingProfileRef.current;
           const profileRef = doc(db, 'profiles', fbUser.uid);
-          const profileSnap = await getDoc(profileRef);
-          if (!profileSnap.exists()) {
-            const baseName = fbUser.displayName || fbUser.email?.split('@')[0] || 'NEXORA Member';
-            const username = sanitizeUsername(
-              (fbUser.email?.split('@')[0] || baseName) + '_' + fbUser.uid.slice(0, 4),
+          const profileSnap = await withTimeout(getDoc(profileRef), 8000, 'Profile fetch');
+          let resultProfile: Profile | null = null;
+
+          if (profileSnap.exists()) {
+            const rawExisting = profileSnap.data() as Partial<Profile> & Record<string, unknown>;
+            const repairPatch: Record<string, unknown> = {};
+            const fallbackName =
+              rawExisting.displayName ||
+              fbUser.displayName?.trim() ||
+              fbUser.email?.split('@')[0] ||
+              (fbUser.phoneNumber ? `Member ${fbUser.phoneNumber.slice(-4)}` : 'NEXORA Member');
+            const fallbackHandle = sanitizeUsername(
+              rawExisting.username || fbUser.email?.split('@')[0] || fbUser.uid,
               fbUser.uid
             );
-            await setDoc(profileRef, {
+            if (!rawExisting.uid) repairPatch.uid = fbUser.uid;
+            if (!rawExisting.username) repairPatch.username = fallbackHandle;
+            if (!rawExisting.displayName) repairPatch.displayName = String(fallbackName).slice(0, 80);
+            if (typeof rawExisting.isPrivate !== 'boolean') repairPatch.isPrivate = false;
+            if (typeof rawExisting.isVerified !== 'boolean') repairPatch.isVerified = false;
+            if (!rawExisting.theme) repairPatch.theme = 'purple';
+            if (typeof rawExisting.friendsCount !== 'number') repairPatch.friendsCount = 0;
+            if (typeof rawExisting.hideActivityStatus !== 'boolean') repairPatch.hideActivityStatus = false;
+            if (!rawExisting.createdAt) repairPatch.createdAt = serverTimestamp();
+
+            if (Object.keys(repairPatch).length > 0) {
+              repairPatch.updatedAt = serverTimestamp();
+              await withTimeout(updateDoc(profileRef, repairPatch), 8000, 'Profile repair').catch((repairErr) => {
+                const parsedRepair = formatFirestoreError(repairErr);
+                if (parsedRepair.isPermissionDenied) {
+                  throw repairErr;
+                }
+              });
+            }
+
+            resultProfile = {
+              uid: fbUser.uid,
+              username: String(rawExisting.username || fallbackHandle),
+              displayName: String(rawExisting.displayName || fallbackName).slice(0, 80),
+              bio: String(rawExisting.bio || ''),
+              education: rawExisting.education ? String(rawExisting.education) : '',
+              workplace: rawExisting.workplace ? String(rawExisting.workplace) : '',
+              hometown: rawExisting.hometown ? String(rawExisting.hometown) : '',
+              interests: Array.isArray(rawExisting.interests) ? rawExisting.interests : [],
+              location: String(rawExisting.location || ''),
+              website: String(rawExisting.website || ''),
+              socialLinks: (rawExisting.socialLinks as Profile['socialLinks']) || undefined,
+              photoURL: String(rawExisting.photoURL || ''),
+              coverURL: String(rawExisting.coverURL || ''),
+              isPrivate: Boolean(rawExisting.isPrivate),
+              isVerified: Boolean(rawExisting.isVerified),
+              theme: (rawExisting.theme as Profile['theme']) || 'purple',
+              visibility: rawExisting.visibility,
+              friendsListPrivacy: rawExisting.friendsListPrivacy,
+              activityVisibility: rawExisting.activityVisibility,
+              pinnedPostId: rawExisting.pinnedPostId ? String(rawExisting.pinnedPostId) : '',
+              featuredPostIds: Array.isArray(rawExisting.featuredPostIds) ? rawExisting.featuredPostIds : [],
+              highlights: Array.isArray(rawExisting.highlights) ? rawExisting.highlights : [],
+              profileFrame: (rawExisting.profileFrame as Profile['profileFrame']) || 'none',
+              profileTrack: (rawExisting.profileTrack as Profile['profileTrack']) || null,
+              friendsCount: typeof rawExisting.friendsCount === 'number' ? rawExisting.friendsCount : 0,
+              hideActivityStatus: Boolean(rawExisting.hideActivityStatus),
+              createdAt: rawExisting.createdAt,
+              updatedAt: rawExisting.updatedAt,
+            };
+            setOwnProfile(resultProfile);
+            writeCachedProfile(resultProfile);
+            setProfileStatus('ready');
+            setProfileError(null);
+            setFirestorePermissionError(null);
+          } else {
+            const rawName =
+              pending?.displayName?.trim() ||
+              fbUser.displayName?.trim() ||
+              fbUser.email?.split('@')[0] ||
+              (fbUser.phoneNumber ? `Member ${fbUser.phoneNumber.slice(-4)}` : 'NEXORA Member');
+            const fallbackBase =
+              (fbUser.email?.split('@')[0] ||
+                (fbUser.phoneNumber ? `u${fbUser.phoneNumber.slice(-6)}` : rawName)) +
+              '_' +
+              fbUser.uid.slice(0, 4);
+            let username = pending?.username
+              ? sanitizeUsername(pending.username, fbUser.uid)
+              : sanitizeUsername(fallbackBase, fbUser.uid);
+
+            // Best-effort uniqueness check without slowing down on failure
+            try {
+              const dupSnap = await getDocs(
+                query(collection(db, 'profiles'), where('username', '==', username), limit(1))
+              );
+              if (!dupSnap.empty && dupSnap.docs[0].id !== fbUser.uid) {
+                username = sanitizeUsername(
+                  `${username.slice(0, 20)}_${fbUser.uid.slice(0, 4)}`,
+                  fbUser.uid
+                );
+              }
+            } catch {
+              // Non-fatal
+            }
+
+            const newProfileBase: Profile = {
               uid: fbUser.uid,
               username,
-              displayName: baseName.slice(0, 80),
+              displayName: rawName.slice(0, 80),
               bio: '',
               location: '',
               website: '',
@@ -253,36 +497,246 @@ export function NexoraProvider({ children }: { children: React.ReactNode }) {
               isPrivate: false,
               isVerified: false,
               theme: 'purple',
+              visibility: 'public',
+              friendsListPrivacy: 'public',
+              activityVisibility: 'friends',
               friendsCount: 0,
               hideActivityStatus: false,
-              createdAt: serverTimestamp(),
-              updatedAt: serverTimestamp(),
-            });
-          }
+            };
 
-          const userRef = doc(db, 'users', fbUser.uid);
-          const userSnap = await getDoc(userRef);
-          if (!userSnap.exists()) {
-            await setDoc(userRef, {
+            await withTimeout(
+              setDoc(profileRef, {
+                ...newProfileBase,
+                createdAt: serverTimestamp(),
+                updatedAt: serverTimestamp(),
+              }),
+              8000,
+              'Profile creation'
+            );
+
+            resultProfile = newProfileBase;
+            setOwnProfile(newProfileBase);
+            writeCachedProfile(newProfileBase);
+            setProfileStatus('ready');
+            setProfileError(null);
+            setFirestorePermissionError(null);
+
+            // Best-effort public username lookup reservation
+            setDoc(doc(db, 'usernames', username), {
               uid: fbUser.uid,
-              email: (fbUser.email || '').slice(0, 254),
-              language: 'en',
-              quietMode: false,
-              focusMode: false,
-              reducedMotion: false,
-              fontSize: 'md',
-              friendRequestPermission: 'everyone',
-              messagePrivacy: 'everyone',
-              notificationSound: true,
-              hiddenPostIds: [],
+              createdAt: serverTimestamp(),
+            }).catch(() => {});
+
+            if (pending?.displayName && !fbUser.displayName) {
+              updateProfile(fbUser, { displayName: rawName.slice(0, 80) }).catch(() => {});
+            }
+          }
+          pendingProfileRef.current = null;
+
+          // Provision private user record in parallel/non-blocking fashion
+          const userRef = doc(db, 'users', fbUser.uid);
+          getDoc(userRef)
+            .then((userSnap) => {
+              if (!userSnap.exists()) {
+                return setDoc(userRef, {
+                  uid: fbUser.uid,
+                  email: (fbUser.email || '').slice(0, 254),
+                  language: 'en',
+                  quietMode: false,
+                  focusMode: false,
+                  reducedMotion: false,
+                  fontSize: 'md',
+                  friendRequestPermission: 'everyone',
+                  messagePrivacy: 'everyone',
+                  notificationSound: true,
+                  hiddenPostIds: [],
+                  createdAt: serverTimestamp(),
+                  updatedAt: serverTimestamp(),
+                });
+              }
+              return undefined;
+            })
+            .catch((err) => handleFirestoreError(err, OperationType.WRITE, `users/${fbUser.uid}`));
+
+          return resultProfile;
+        } catch (err) {
+          const parsed = formatFirestoreError(err);
+          setProfileError(parsed.message);
+          setProfileStatus((prev) => (prev === 'ready' ? 'ready' : 'error'));
+          if (parsed.isPermissionDenied) {
+            setFirestorePermissionError(parsed.message);
+          }
+          handleFirestoreError(err, OperationType.WRITE, `profiles/${fbUser.uid}`);
+          return null;
+        } finally {
+          provisioningUidRef.current = null;
+          if (provisioningPromiseRef.current?.uid === fbUser.uid) {
+            provisioningPromiseRef.current = null;
+          }
+        }
+      };
+
+      const promise = run();
+      provisioningPromiseRef.current = { uid: fbUser.uid, promise };
+      return promise;
+    },
+    [writeCachedProfile]
+  );
+
+  const ensureMyProfile = useCallback(async (): Promise<Profile | null> => {
+    const cur = auth.currentUser;
+    if (!cur) return null;
+    setProfileError(null);
+    if (!ownProfile) setProfileStatus('loading');
+    return provisionUserRecord(cur);
+  }, [ownProfile, provisionUserRecord]);
+
+  const saveMyProfilePatch = useCallback(
+    async (patch: Partial<Profile>): Promise<Profile> => {
+      const cur = auth.currentUser;
+      if (!cur) throw new Error('You must be signed in to update your profile.');
+      const profileRef = doc(db, 'profiles', cur.uid);
+      const cleanPatch: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(patch)) {
+        if (v !== undefined) cleanPatch[k] = v;
+      }
+
+      const fallbackName =
+        (typeof cleanPatch.displayName === 'string' && cleanPatch.displayName.trim()) ||
+        ownProfile?.displayName ||
+        cur.displayName?.trim() ||
+        cur.email?.split('@')[0] ||
+        (cur.phoneNumber ? `Member ${cur.phoneNumber.slice(-4)}` : 'NEXORA Member');
+      const fallbackUsername = sanitizeUsername(
+        (typeof cleanPatch.username === 'string' && cleanPatch.username) ||
+          ownProfile?.username ||
+          cur.email?.split('@')[0] ||
+          cur.uid,
+        cur.uid
+      );
+
+      try {
+        await withTimeout(
+          updateDoc(profileRef, {
+            ...cleanPatch,
+            updatedAt: serverTimestamp(),
+          }),
+          8000,
+          'Profile save'
+        );
+      } catch (err) {
+        const code =
+          err && typeof err === 'object' && 'code' in err ? String((err as { code?: unknown }).code || '') : '';
+        if (code === 'not-found' || String(err).toLowerCase().includes('no document to update')) {
+          const baseDoc: Profile = {
+            uid: cur.uid,
+            username: fallbackUsername,
+            displayName: String(fallbackName).slice(0, 80),
+            bio: ownProfile?.bio || '',
+            location: ownProfile?.location || '',
+            website: ownProfile?.website || '',
+            photoURL: ownProfile?.photoURL || (cur.photoURL || '').slice(0, 500),
+            coverURL: ownProfile?.coverURL || '',
+            isPrivate: ownProfile?.isPrivate ?? false,
+            isVerified: ownProfile?.isVerified ?? false,
+            theme: ownProfile?.theme || 'purple',
+            visibility: ownProfile?.visibility || 'public',
+            friendsListPrivacy: ownProfile?.friendsListPrivacy || 'public',
+            activityVisibility: ownProfile?.activityVisibility || 'friends',
+            friendsCount: ownProfile?.friendsCount ?? 0,
+            hideActivityStatus: ownProfile?.hideActivityStatus ?? false,
+            ...patch,
+          };
+          await withTimeout(
+            setDoc(profileRef, {
+              ...baseDoc,
+              uid: cur.uid,
+              isVerified: Boolean(ownProfile?.isVerified ?? false),
+              friendsCount: typeof ownProfile?.friendsCount === 'number' ? ownProfile.friendsCount : 0,
               createdAt: serverTimestamp(),
               updatedAt: serverTimestamp(),
-            });
-          }
-        } catch (err) {
-          console.error('Error provisioning user record:', err);
+            }),
+            8000,
+            'Profile creation'
+          );
+        } else {
+          throw err;
         }
+      }
+
+      const nextProfile: Profile = {
+        uid: cur.uid,
+        username: fallbackUsername,
+        displayName: String(fallbackName).slice(0, 80),
+        bio: ownProfile?.bio || '',
+        education: ownProfile?.education || '',
+        workplace: ownProfile?.workplace || '',
+        hometown: ownProfile?.hometown || '',
+        interests: ownProfile?.interests || [],
+        location: ownProfile?.location || '',
+        website: ownProfile?.website || '',
+        socialLinks: ownProfile?.socialLinks,
+        photoURL: ownProfile?.photoURL || (cur.photoURL || '').slice(0, 500),
+        coverURL: ownProfile?.coverURL || '',
+        isPrivate: ownProfile?.isPrivate ?? false,
+        isVerified: ownProfile?.isVerified ?? false,
+        theme: ownProfile?.theme || 'purple',
+        visibility: ownProfile?.visibility || 'public',
+        friendsListPrivacy: ownProfile?.friendsListPrivacy || 'public',
+        activityVisibility: ownProfile?.activityVisibility || 'friends',
+        pinnedPostId: ownProfile?.pinnedPostId || '',
+        featuredPostIds: ownProfile?.featuredPostIds || [],
+        highlights: ownProfile?.highlights || [],
+        profileFrame: ownProfile?.profileFrame || 'none',
+        profileTrack: ownProfile?.profileTrack ?? null,
+        friendsCount: ownProfile?.friendsCount ?? 0,
+        hideActivityStatus: ownProfile?.hideActivityStatus ?? false,
+        ...patch,
+      };
+      setOwnProfile(nextProfile);
+      writeCachedProfile(nextProfile);
+      setProfileStatus('ready');
+      setProfileError(null);
+      setFirestorePermissionError(null);
+      return nextProfile;
+    },
+    [ownProfile, writeCachedProfile]
+  );
+
+  const retryFirestore = useCallback(async (): Promise<Profile | null> => {
+    setFirestorePermissionError(null);
+    setProfileError(null);
+    setFirestoreEpoch((e) => e + 1);
+    if (auth.currentUser) {
+      return provisionUserRecord(auth.currentUser);
+    }
+    return null;
+  }, [provisionUserRecord]);
+
+  // Firebase Auth listener — non-blocking for instant startup
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, (fbUser) => {
+      setUser(fbUser);
+      setEmailVerified(Boolean(fbUser?.emailVerified));
+      // Unblock UI immediately instead of stalling on slow/failing Firestore roundtrips
+      setAuthReady(true);
+
+      if (fbUser) {
+        const cached = readCachedProfile(fbUser.uid);
+        if (cached) {
+          setOwnProfile(cached);
+          setProfileStatus('ready');
+        } else {
+          setOwnProfile(null);
+          setProfileStatus('loading');
+        }
+        setProfileError(null);
+        void provisionUserRecord(fbUser);
       } else {
+        setOwnProfile(null);
+        setProfileStatus('loading');
+        setProfileError(null);
+        setFirestorePermissionError(null);
         setMyPrivate(null);
         setProfilesList([]);
         setFriendships([]);
@@ -293,19 +747,55 @@ export function NexoraProvider({ children }: { children: React.ReactNode }) {
         setBookmarks([]);
         setNotes([]);
       }
-      setAuthReady(true);
     });
     return unsub;
-  }, []);
+  }, [provisionUserRecord, readCachedProfile]);
+
+  // Automatically retry profile sync when the device comes back online
+  useEffect(() => {
+    const handleOnline = () => {
+      if (auth.currentUser && (profileStatus !== 'ready' || profileError)) {
+        setProfileError(null);
+        void provisionUserRecord(auth.currentUser);
+      }
+    };
+    window.addEventListener('online', handleOnline);
+    return () => window.removeEventListener('online', handleOnline);
+  }, [profileError, profileStatus, provisionUserRecord]);
 
   const uid = user?.uid || null;
-  const isAdmin = Boolean(user && user.emailVerified && user.email === ADMIN_EMAIL);
+  const isAdmin = Boolean(user && emailVerified && user.email === ADMIN_EMAIL);
 
-  // Live Firestore subscriptions (strictly gated on authReady && uid, bounded with limit)
+  // Live Firestore subscriptions (gated on authReady && uid, lean limits for speed)
   useEffect(() => {
     if (!authReady || !uid) return;
 
     const unsubs: Array<() => void> = [];
+
+    // Dedicated own-profile listener (1 doc — fast, never depends on collection list limit!)
+    unsubs.push(
+      onSnapshot(
+        doc(db, 'profiles', uid),
+        (snap) => {
+          setFirestorePermissionError(null);
+          if (snap.exists()) {
+            const p = snap.data() as Profile;
+            setOwnProfile(p);
+            writeCachedProfile(p);
+            setProfileStatus('ready');
+            setProfileError(null);
+          } else {
+            setProfileStatus((prev) => (prev === 'error' ? 'error' : 'missing'));
+          }
+        },
+        (err) => {
+          const parsed = formatFirestoreError(err);
+          setProfileError(parsed.message);
+          setProfileStatus((prev) => (prev === 'ready' ? 'ready' : 'error'));
+          handleFirestoreError(err, OperationType.GET, `profiles/${uid}`);
+        }
+      )
+    );
 
     unsubs.push(
       onSnapshot(
@@ -321,7 +811,7 @@ export function NexoraProvider({ children }: { children: React.ReactNode }) {
 
     unsubs.push(
       onSnapshot(
-        query(collection(db, 'profiles'), limit(200)),
+        query(collection(db, 'profiles'), limit(80)),
         (snap) => {
           setProfilesList(snap.docs.map((d) => d.data() as Profile));
         },
@@ -331,7 +821,7 @@ export function NexoraProvider({ children }: { children: React.ReactNode }) {
 
     unsubs.push(
       onSnapshot(
-        query(collection(db, 'friendships'), limit(400)),
+        query(collection(db, 'friendships'), limit(150)),
         (snap) => {
           setFriendships(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<FriendshipDoc, 'id'>) })));
         },
@@ -341,7 +831,7 @@ export function NexoraProvider({ children }: { children: React.ReactNode }) {
 
     unsubs.push(
       onSnapshot(
-        query(collection(db, 'friendRequests'), where('fromUid', '==', uid), limit(150)),
+        query(collection(db, 'friendRequests'), where('fromUid', '==', uid), limit(50)),
         (snap) => {
           setSentRequests(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<FriendRequestDoc, 'id'>) })));
         },
@@ -351,7 +841,7 @@ export function NexoraProvider({ children }: { children: React.ReactNode }) {
 
     unsubs.push(
       onSnapshot(
-        query(collection(db, 'friendRequests'), where('toUid', '==', uid), limit(150)),
+        query(collection(db, 'friendRequests'), where('toUid', '==', uid), limit(50)),
         (snap) => {
           setReceivedRequests(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<FriendRequestDoc, 'id'>) })));
         },
@@ -361,7 +851,7 @@ export function NexoraProvider({ children }: { children: React.ReactNode }) {
 
     unsubs.push(
       onSnapshot(
-        query(collection(db, 'blocks'), where('blockerUid', '==', uid), limit(150)),
+        query(collection(db, 'blocks'), where('blockerUid', '==', uid), limit(50)),
         (snap) => {
           setBlocks(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<BlockDoc, 'id'>) })));
         },
@@ -369,9 +859,11 @@ export function NexoraProvider({ children }: { children: React.ReactNode }) {
       )
     );
 
+    let notifInitialized = false;
+    const seenNotifIds = new Set<string>();
     unsubs.push(
       onSnapshot(
-        query(collection(db, 'notifications'), where('recipientUid', '==', uid), limit(100)),
+        query(collection(db, 'notifications'), where('recipientUid', '==', uid), limit(40)),
         (snap) => {
           const items = snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<NotificationDoc, 'id'>) }));
           items.sort((a, b) => {
@@ -379,6 +871,14 @@ export function NexoraProvider({ children }: { children: React.ReactNode }) {
             const bm = (b.createdAt as { toMillis?: () => number } | undefined)?.toMillis?.() || 0;
             return bm - am;
           });
+          if (notifInitialized) {
+            const hasNewUnread = items.some((n) => !n.isRead && !seenNotifIds.has(n.id));
+            if (hasNewUnread && notifSoundPrefsRef.current.enabled && !notifSoundPrefsRef.current.quiet) {
+              playNexoraSound(notifSoundPrefsRef.current.tone);
+            }
+          }
+          for (const n of items) seenNotifIds.add(n.id);
+          notifInitialized = true;
           setNotifications(items);
         },
         (err) => handleFirestoreError(err, OperationType.LIST, 'notifications')
@@ -387,7 +887,7 @@ export function NexoraProvider({ children }: { children: React.ReactNode }) {
 
     unsubs.push(
       onSnapshot(
-        query(collection(db, 'bookmarks'), where('uid', '==', uid), limit(200)),
+        query(collection(db, 'bookmarks'), where('uid', '==', uid), limit(60)),
         (snap) => {
           setBookmarks(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<BookmarkDoc, 'id'>) })));
         },
@@ -397,7 +897,7 @@ export function NexoraProvider({ children }: { children: React.ReactNode }) {
 
     unsubs.push(
       onSnapshot(
-        query(collection(db, 'notes'), where('privacy', 'in', ['public', 'friends']), limit(100)),
+        query(collection(db, 'notes'), where('privacy', 'in', ['public', 'friends']), limit(40)),
         (snap) => {
           const now = Date.now();
           const items = snap.docs
@@ -412,18 +912,19 @@ export function NexoraProvider({ children }: { children: React.ReactNode }) {
     return () => {
       for (const u of unsubs) u();
     };
-  }, [authReady, uid]);
+  }, [authReady, uid, firestoreEpoch, writeCachedProfile]);
 
   const profilesMap = useMemo(() => {
     const map: Record<string, Profile> = {};
     for (const p of profilesList) map[p.uid] = p;
+    if (ownProfile) map[ownProfile.uid] = ownProfile;
     return map;
-  }, [profilesList]);
+  }, [profilesList, ownProfile]);
 
   const profilesMapRef = useRef(profilesMap);
   profilesMapRef.current = profilesMap;
 
-  const myProfile = uid ? profilesMap[uid] || null : null;
+  const myProfile = uid ? ownProfile || profilesMap[uid] || null : null;
 
   const friendRequests = useMemo(() => {
     const map = new Map<string, FriendRequestDoc>();
@@ -993,13 +1494,240 @@ export function NexoraProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   // Auth helpers
+  const setPendingSignupProfile = useCallback(
+    (data: { displayName?: string; username?: string } | null) => {
+      pendingProfileRef.current = data;
+    },
+    []
+  );
+
+  const checkUsernameAvailable = useCallback(
+    async (
+      raw: string
+    ): Promise<{ available: boolean; normalized: string; reason?: string; unchecked?: boolean }> => {
+      const normalized = raw.trim().toLowerCase();
+      if (normalized.length < 3) {
+        return { available: false, normalized, reason: 'Use at least 3 characters' };
+      }
+      if (normalized.length > 26) {
+        return { available: false, normalized, reason: 'Maximum 26 characters' };
+      }
+      if (!/^[a-z0-9_.]+$/.test(normalized)) {
+        return { available: false, normalized, reason: 'Only letters, numbers, _ and .' };
+      }
+      if (normalized.startsWith('.') || normalized.endsWith('.') || normalized.includes('..')) {
+        return { available: false, normalized, reason: 'Cannot start/end with "." or use ".."' };
+      }
+
+      // 1. Check public usernames lookup doc (works both signed out & signed in)
+      try {
+        const resSnap = await getDoc(doc(db, 'usernames', normalized));
+        if (resSnap.exists()) {
+          const ownerUid = (resSnap.data() as { uid?: string })?.uid;
+          if (!auth.currentUser || ownerUid !== auth.currentUser.uid) {
+            return { available: false, normalized, reason: 'Username is already taken' };
+          }
+          return { available: true, normalized };
+        }
+      } catch {
+        // Fallback below if usernames collection rule isn't deployed yet
+      }
+
+      // 2. If signed in, also verify against profiles collection
+      if (auth.currentUser) {
+        try {
+          const snap = await getDocs(
+            query(collection(db, 'profiles'), where('username', '==', normalized), limit(1))
+          );
+          if (!snap.empty && snap.docs[0].id !== auth.currentUser.uid) {
+            return { available: false, normalized, reason: 'Username is already taken' };
+          }
+          return { available: true, normalized };
+        } catch {
+          return {
+            available: true,
+            normalized,
+            unchecked: true,
+            reason: 'Format valid — uniqueness checked on save',
+          };
+        }
+      }
+
+      return {
+        available: true,
+        normalized,
+        unchecked: true,
+        reason: 'Format valid — verified on sign-up',
+      };
+    },
+    []
+  );
+
   const signInWithGoogle = useCallback(async () => {
     await signInWithPopup(auth, googleProvider);
   }, []);
 
+  const signInWithEmail = useCallback(async (email: string, password: string) => {
+    await signInWithEmailAndPassword(auth, email.trim(), password);
+  }, []);
+
+  const signUpWithEmail = useCallback(
+    async (params: {
+      email: string;
+      password: string;
+      displayName: string;
+      username: string;
+    }): Promise<{ verificationSent: boolean }> => {
+      const displayName = params.displayName.trim();
+      if (displayName.length < 2) {
+        throw new Error('Please enter your full name (at least 2 characters).');
+      }
+      const check = await checkUsernameAvailable(params.username);
+      if (!check.available) {
+        throw new Error(check.reason || 'Please choose a valid, available username.');
+      }
+
+      pendingProfileRef.current = { displayName, username: check.normalized };
+      try {
+        const cred = await createUserWithEmailAndPassword(auth, params.email.trim(), params.password);
+        await updateProfile(cred.user, { displayName: displayName.slice(0, 80) });
+        let verificationSent = false;
+        try {
+          await sendEmailVerification(cred.user);
+          verificationSent = true;
+        } catch (vErr) {
+          console.warn('Could not send verification email automatically:', vErr);
+        }
+        return { verificationSent };
+      } catch (err) {
+        pendingProfileRef.current = null;
+        throw err;
+      }
+    },
+    [checkUsernameAvailable]
+  );
+
+  const sendPasswordReset = useCallback(async (email: string) => {
+    const clean = email.trim();
+    if (!clean) throw new Error('Please enter your email address.');
+    await sendPasswordResetEmail(auth, clean);
+  }, []);
+
+  const resendVerificationEmail = useCallback(async () => {
+    const cur = auth.currentUser;
+    if (!cur) throw new Error('Sign in required.');
+    await reload(cur);
+    if (auth.currentUser?.emailVerified) {
+      await auth.currentUser.getIdToken(true).catch(() => {});
+      setEmailVerified(true);
+      setUser(auth.currentUser);
+      setAuthTick((t) => t + 1);
+      showToast('Your email is already verified!', 'success');
+      return;
+    }
+    try {
+      await sendEmailVerification(cur, {
+        url: window.location.origin,
+        handleCodeInApp: false,
+      });
+    } catch (err) {
+      const code =
+        err && typeof err === 'object' && 'code' in err ? String((err as { code?: unknown }).code || '') : '';
+      if (
+        code === 'auth/unauthorized-continue-uri' ||
+        code === 'auth/invalid-continue-uri' ||
+        code === 'auth/missing-continue-uri'
+      ) {
+        await sendEmailVerification(cur);
+      } else {
+        throw err;
+      }
+    }
+    showToast(
+      `Verification email sent to ${cur.email || 'your inbox'}. Check Inbox & Spam.`,
+      'success'
+    );
+  }, [showToast]);
+
+  const refreshAuthUser = useCallback(async (): Promise<boolean> => {
+    const cur = auth.currentUser;
+    if (!cur) return false;
+    await reload(cur);
+    const verified = Boolean(auth.currentUser?.emailVerified);
+    if (verified) {
+      await auth.currentUser?.getIdToken(true).catch(() => {});
+    }
+    setEmailVerified(verified);
+    setUser(auth.currentUser);
+    setAuthTick((t) => t + 1);
+    return verified;
+  }, []);
+
+  // Automatically re-check verification status when returning to NEXORA after clicking email link
+  useEffect(() => {
+    if (!user?.email || emailVerified) return;
+    let lastCheckedAt = 0;
+    const maybeRefresh = () => {
+      if (document.visibilityState === 'hidden') return;
+      const now = Date.now();
+      if (now - lastCheckedAt < 3000) return;
+      lastCheckedAt = now;
+      void refreshAuthUser().then((verified) => {
+        if (verified) {
+          showToast('Email verified successfully!', 'success');
+        }
+      }).catch(() => {});
+    };
+    window.addEventListener('focus', maybeRefresh);
+    document.addEventListener('visibilitychange', maybeRefresh);
+    return () => {
+      window.removeEventListener('focus', maybeRefresh);
+      document.removeEventListener('visibilitychange', maybeRefresh);
+    };
+  }, [emailVerified, refreshAuthUser, showToast, user?.email]);
+
+  const changePassword = useCallback(
+    async (currentPassword: string, newPassword: string) => {
+      const cur = auth.currentUser;
+      if (!cur || !cur.email) {
+        throw new Error('Password change is only available for email & password accounts.');
+      }
+      if (newPassword.length < 8) {
+        throw new Error('New password must be at least 8 characters long.');
+      }
+      const cred = EmailAuthProvider.credential(cur.email, currentPassword);
+      await reauthenticateWithCredential(cur, cred);
+      await updatePassword(cur, newPassword);
+      showToast('Password updated successfully.', 'success');
+    },
+    [showToast]
+  );
+
+  const updatePrivateAccount = useCallback(
+    async (isPrivate: boolean) => {
+      if (!uid) return;
+      try {
+        await updateDoc(doc(db, 'profiles', uid), {
+          isPrivate,
+          visibility: isPrivate ? 'friends' : 'public',
+          updatedAt: serverTimestamp(),
+        });
+        showToast(
+          isPrivate ? 'Account set to Private.' : 'Account set to Public.',
+          'success'
+        );
+      } catch (err) {
+        showToast(formatFirestoreError(err).message, 'error');
+        handleFirestoreError(err, OperationType.UPDATE, `profiles/${uid}`);
+      }
+    },
+    [showToast, uid]
+  );
+
   const logout = useCallback(async () => {
     stopTrackPreview();
     if (activeCallRef.current) await endCall('ended');
+    pendingProfileRef.current = null;
     await signOut(auth);
   }, [endCall, stopTrackPreview]);
 
@@ -1021,6 +1749,7 @@ export function NexoraProvider({ children }: { children: React.ReactNode }) {
         sendWs({ type: 'presence:visibility', hideActivity: hide });
         showToast(hide ? 'Activity status hidden.' : 'Activity status visible.', 'success');
       } catch (err) {
+        showToast(formatFirestoreError(err).message, 'error');
         handleFirestoreError(err, OperationType.UPDATE, `profiles/${uid}`);
       }
     },
@@ -1296,6 +2025,12 @@ export function NexoraProvider({ children }: { children: React.ReactNode }) {
     authReady,
     isAdmin,
     myProfile,
+    profileStatus,
+    profileError,
+    firestorePermissionError,
+    ensureMyProfile,
+    saveMyProfilePatch,
+    retryFirestore,
     myPrivate,
     profilesMap,
     profilesList,
@@ -1315,7 +2050,17 @@ export function NexoraProvider({ children }: { children: React.ReactNode }) {
     sessionSeconds,
     toast,
     showToast,
+    emailVerified,
     signInWithGoogle,
+    signInWithEmail,
+    signUpWithEmail,
+    sendPasswordReset,
+    resendVerificationEmail,
+    refreshAuthUser,
+    changePassword,
+    checkUsernameAvailable,
+    setPendingSignupProfile,
+    updatePrivateAccount,
     logout,
     sendTyping,
     updatePresenceVisibility,

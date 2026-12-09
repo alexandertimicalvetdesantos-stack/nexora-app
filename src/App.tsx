@@ -1,4 +1,4 @@
-import { useEffect, useState, useCallback } from 'react';
+import { lazy, Suspense, useEffect, useState, useCallback } from 'react';
 import {
   Home,
   Film,
@@ -25,34 +25,60 @@ import {
   Loader2,
   Orbit,
   ArrowUpRight,
+  MailCheck,
+  RefreshCw,
+  Globe,
+  AlertTriangle,
 } from 'lucide-react';
 import { NexoraProvider, useNexora } from './context/NexoraContext';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { NexoraLogo } from './components/NexoraLogo';
 import { AuthSplash } from './components/AuthSplash';
 import { Avatar } from './components/Avatar';
-import { CallOverlay } from './components/CallOverlay';
 import { HomeFeedView } from './components/HomeFeedView';
-import { ReelsView } from './components/ReelsView';
-import { MessagesView } from './components/MessagesView';
-import { FriendsView } from './components/FriendsView';
-import { ProfileView } from './components/ProfileView';
-import { GiminiView } from './components/GiminiView';
-import { MusicLibrary } from './components/MusicLibraryModal';
-import {
-  ExploreView,
-  NotificationsView,
-  CommunitiesView,
-  EventsView,
-  CreatorStudioView,
-  EntertainmentView,
-  SettingsView,
-  AdminDashboardView,
-} from './components/SecondaryHubViews';
-import { NexoraUniverseView } from './components/universe/NexoraUniverseView';
+import { PWAInstallButton, OfflineIndicator } from './components/PWAInstallPrompt';
 import { UNIVERSE_CATEGORIES, UNIVERSE_FEATURES, UNIVERSE_FEATURE_MAP } from './data/universeCatalog';
-import { formatLastSeen } from './lib/firebase';
+import { formatAuthError, formatLastSeen } from './lib/firebase';
 import type { MainTab, PostDoc, SecondaryView } from './types';
+
+// Code-split heavy views so initial startup on Android / mobile is fast
+const CallOverlay = lazy(() => import('./components/CallOverlay').then((m) => ({ default: m.CallOverlay })));
+const ReelsView = lazy(() => import('./components/ReelsView').then((m) => ({ default: m.ReelsView })));
+const MessagesView = lazy(() => import('./components/MessagesView').then((m) => ({ default: m.MessagesView })));
+const FriendsView = lazy(() => import('./components/FriendsView').then((m) => ({ default: m.FriendsView })));
+const ProfileView = lazy(() => import('./components/ProfileView').then((m) => ({ default: m.ProfileView })));
+const GiminiView = lazy(() => import('./components/GiminiView').then((m) => ({ default: m.GiminiView })));
+const MusicLibrary = lazy(() => import('./components/MusicLibraryModal').then((m) => ({ default: m.MusicLibrary })));
+const NexoraUniverseView = lazy(() =>
+  import('./components/universe/NexoraUniverseView').then((m) => ({ default: m.NexoraUniverseView }))
+);
+const GlobalExploreView = lazy(() => import('./components/global/GlobalExploreView'));
+const ExploreView = lazy(() => import('./components/SecondaryHubViews').then((m) => ({ default: m.ExploreView })));
+const NotificationsView = lazy(() =>
+  import('./components/SecondaryHubViews').then((m) => ({ default: m.NotificationsView }))
+);
+const CommunitiesView = lazy(() =>
+  import('./components/SecondaryHubViews').then((m) => ({ default: m.CommunitiesView }))
+);
+const EventsView = lazy(() => import('./components/SecondaryHubViews').then((m) => ({ default: m.EventsView })));
+const CreatorStudioView = lazy(() =>
+  import('./components/SecondaryHubViews').then((m) => ({ default: m.CreatorStudioView }))
+);
+const EntertainmentView = lazy(() =>
+  import('./components/SecondaryHubViews').then((m) => ({ default: m.EntertainmentView }))
+);
+const SettingsView = lazy(() => import('./components/SecondaryHubViews').then((m) => ({ default: m.SettingsView })));
+const AdminDashboardView = lazy(() =>
+  import('./components/SecondaryHubViews').then((m) => ({ default: m.AdminDashboardView }))
+);
+
+function ViewFallback() {
+  return (
+    <div className="max-w-3xl mx-auto py-16 flex items-center justify-center">
+      <Loader2 className="w-5 h-5 animate-spin text-purple-600" />
+    </div>
+  );
+}
 
 function parseUniverseHash(): { inUniverse: boolean; featureId: string | null } {
   const hash = window.location.hash || '';
@@ -69,6 +95,12 @@ function parseUniverseHash(): { inUniverse: boolean; featureId: string | null } 
 function NexoraShell() {
   const {
     user,
+    emailVerified,
+    resendVerificationEmail,
+    refreshAuthUser,
+    firestorePermissionError,
+    retryFirestore,
+    showToast,
     authReady,
     isAdmin,
     myProfile,
@@ -97,6 +129,17 @@ function NexoraShell() {
   const [activeConvId, setActiveConvId] = useState<string | null>(null);
   const [pendingSharePost, setPendingSharePost] = useState<PostDoc | null>(null);
   const [triggerPostComposer, setTriggerPostComposer] = useState(false);
+  const [verifyBannerDismissed, setVerifyBannerDismissed] = useState(false);
+  const [permBannerDismissed, setPermBannerDismissed] = useState(false);
+  const [gmpQuotaExceeded, setGmpQuotaExceeded] = useState(false);
+  const [verifyBusy, setVerifyBusy] = useState<'resend' | 'refresh' | null>(null);
+
+  // Listen for Google Maps Platform Demo Key quota exhaustion events
+  useEffect(() => {
+    const onQuota = () => setGmpQuotaExceeded(true);
+    window.addEventListener('gmp-quota-exceeded', onQuota);
+    return () => window.removeEventListener('gmp-quota-exceeded', onQuota);
+  }, []);
 
   // Sync browser & Android hardware/gesture Back navigation with Universe routes
   useEffect(() => {
@@ -230,7 +273,42 @@ function NexoraShell() {
     { id: 'profile', label: 'Profile', icon: UserIcon },
   ];
 
+  const mobileBottomTabs = primaryTabs;
+
+  const showEmailVerifyBanner = Boolean(user.email && !emailVerified && !verifyBannerDismissed);
+
+  const handleResendVerification = async () => {
+    setVerifyBusy('resend');
+    try {
+      await resendVerificationEmail();
+    } catch (err) {
+      showToast(formatAuthError(err), 'error');
+    } finally {
+      setVerifyBusy(null);
+    }
+  };
+
+  const handleRefreshVerification = async () => {
+    setVerifyBusy('refresh');
+    try {
+      const ok = await refreshAuthUser();
+      if (ok) {
+        showToast('Email verified! Account security & admin checks updated.', 'success');
+      } else {
+        showToast(
+          `Email verification is still pending for ${user.email || 'your account'}. Open the link in your inbox (check Spam), then tap Refresh Status.`,
+          'info'
+        );
+      }
+    } catch (err) {
+      showToast(formatAuthError(err), 'error');
+    } finally {
+      setVerifyBusy(null);
+    }
+  };
+
   const menuItems: Array<{ id: SecondaryView; label: string; icon: typeof Compass; badge?: number }> = [
+    { id: 'global_explore', label: 'Global Explore', icon: Globe },
     { id: 'universe', label: 'NEXORA Universe', icon: Orbit },
     { id: 'explore', label: 'Explore & Search', icon: Search },
     { id: 'gimini', label: 'Google Gemini', icon: Sparkles },
@@ -247,7 +325,7 @@ function NexoraShell() {
   const showRightRail = !secondary && mainTab === 'home';
 
   return (
-    <div className="min-h-screen bg-zinc-50 dark:bg-[#0B0D14] text-zinc-950 dark:text-zinc-100 flex">
+    <div className="min-h-screen w-full max-w-full overflow-x-hidden bg-zinc-50 dark:bg-[#0B0D14] text-zinc-950 dark:text-zinc-100 flex">
       {/* Desktop Left Sidebar */}
       <aside className="hidden lg:flex lg:flex-col w-64 shrink-0 sticky top-0 h-screen bg-white dark:bg-[#0F121D] border-r border-zinc-200 dark:border-zinc-800/90 px-4 py-5 justify-between overflow-y-auto no-scrollbar">
         <div className="space-y-6">
@@ -325,6 +403,7 @@ function NexoraShell() {
               );
             })}
           </div>
+          <PWAInstallButton variant="sidebar" />
         </div>
 
         {/* Bottom signed-in user row */}
@@ -354,6 +433,19 @@ function NexoraShell() {
             <NexoraLogo size="sm" />
           </button>
           <div className="flex items-center gap-1">
+            <PWAInstallButton variant="compact" />
+            <button
+              onClick={() => navigateSecondary('global_explore')}
+              aria-label="Global Explore"
+              className={`min-h-[42px] min-w-[42px] rounded-xl flex items-center justify-center ${
+                secondary === 'global_explore'
+                  ? 'text-purple-600 dark:text-purple-400'
+                  : 'text-zinc-600 dark:text-zinc-300'
+              }`}
+              title="Global Explore"
+            >
+              <Globe className="w-5 h-5" />
+            </button>
             <button
               onClick={() => navigateSecondary('explore')}
               aria-label="Search"
@@ -381,10 +473,117 @@ function NexoraShell() {
           </div>
         </header>
 
+        {/* Google Maps Platform Demo Key Quota Banner */}
+        {gmpQuotaExceeded && (
+          <div className="bg-amber-50 dark:bg-amber-950/40 border-b border-amber-300 dark:border-amber-800 px-4 sm:px-6 py-2.5 sticky top-[52px] lg:top-0 z-30">
+            <div className="max-w-5xl mx-auto flex flex-wrap items-center justify-between gap-2 text-xs text-amber-950 dark:text-amber-100">
+              <div className="flex items-center gap-2 min-w-0">
+                <AlertTriangle className="w-4 h-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                <span>
+                  Google Maps demo-key quota limit reached.{' '}
+                  <a
+                    href="https://developers.google.com/maps/ai/ai-studio?utm_campaign=gmp_mcp_codeassist_v1_aistudio#quota_exceeded_errors"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="font-bold underline hover:opacity-80"
+                  >
+                    Learn how to add your own billing-enabled API key ↗
+                  </a>
+                </span>
+              </div>
+              <button
+                onClick={() => setGmpQuotaExceeded(false)}
+                aria-label="Dismiss Google Maps quota notice"
+                className="p-1 text-amber-800 dark:text-amber-200 hover:opacity-75"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Non-blocking Email Verification Banner */}
+        {showEmailVerifyBanner && (
+          <div className="bg-amber-50 dark:bg-amber-950/35 border-b border-amber-200 dark:border-amber-800/60 px-4 sm:px-6 py-2.5">
+            <div className="max-w-5xl mx-auto flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex items-center gap-2 text-amber-900 dark:text-amber-200 min-w-0">
+                <MailCheck className="w-4 h-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                <span className="break-words">
+                  Email verification is still pending for <strong>{user.email}</strong>. Public features stay available — verify for account security &amp; recovery.
+                </span>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  onClick={handleResendVerification}
+                  disabled={verifyBusy !== null}
+                  className="px-2.5 py-1 rounded-lg bg-amber-600 text-white font-semibold hover:bg-amber-700 disabled:opacity-60"
+                >
+                  {verifyBusy === 'resend' ? 'Sending…' : 'Resend Verification Email'}
+                </button>
+                <button
+                  onClick={handleRefreshVerification}
+                  disabled={verifyBusy !== null}
+                  className="px-2.5 py-1 rounded-lg border border-amber-300 dark:border-amber-700 text-amber-900 dark:text-amber-200 font-semibold inline-flex items-center gap-1 hover:bg-amber-100 dark:hover:bg-amber-900/40 disabled:opacity-60"
+                >
+                  <RefreshCw className={`w-3 h-3 ${verifyBusy === 'refresh' ? 'animate-spin' : ''}`} />
+                  Refresh Status
+                </button>
+                <button
+                  onClick={() => setVerifyBannerDismissed(true)}
+                  aria-label="Dismiss verification notice"
+                  className="p-1 text-amber-700 dark:text-amber-300 hover:opacity-75"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Non-blocking Firestore Permission Denied Banner */}
+        {firestorePermissionError && !permBannerDismissed && (
+          <div className="bg-red-50 dark:bg-red-950/35 border-b border-red-200 dark:border-red-800/60 px-4 sm:px-6 py-2.5">
+            <div className="max-w-5xl mx-auto flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex items-center gap-2 text-red-900 dark:text-red-200 min-w-0">
+                <Shield className="w-4 h-4 shrink-0 text-red-600 dark:text-red-400" />
+                <span className="break-words">{firestorePermissionError}</span>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  onClick={async () => {
+                    showToast('Checking Cloud Firestore connection…', 'info');
+                    const synced = await retryFirestore();
+                    if (synced) {
+                      showToast('Cloud Firestore synced!', 'success');
+                    }
+                  }}
+                  className="px-2.5 py-1 rounded-lg bg-red-600 text-white font-semibold hover:bg-red-700 inline-flex items-center gap-1"
+                >
+                  <RefreshCw className="w-3 h-3" /> Retry
+                </button>
+                <button
+                  onClick={() => setPermBannerDismissed(true)}
+                  aria-label="Dismiss database notice"
+                  className="p-1 text-red-700 dark:text-red-300 hover:opacity-75"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
         {/* Scrollable Workspace */}
-        <main className="flex-1 px-4 sm:px-6 lg:px-8 py-5 pb-24 lg:pb-8 flex gap-8 justify-center">
+        <main className="flex-1 px-3 sm:px-6 lg:px-8 py-4 sm:py-5 pb-24 lg:pb-8 flex gap-8 justify-center min-w-0">
           <div className="flex-1 min-w-0">
-            {secondary === 'explore' ? (
+            <Suspense fallback={<ViewFallback />}>
+            {secondary === 'global_explore' ? (
+              <GlobalExploreView
+                currentUid={myUid}
+                friendUids={getFriendUids(myUid)}
+                profilesMap={profilesMap}
+              />
+            ) : secondary === 'explore' ? (
               <ExploreView
                 onOpenProfile={handleOpenProfile}
                 onOpenMusic={() => navigateSecondary('music')}
@@ -449,6 +648,7 @@ function NexoraShell() {
                 onSharePostToMessage={handleSharePostToMessage}
               />
             )}
+            </Suspense>
           </div>
 
           {/* Desktop Right Rail (on Home only) */}
@@ -494,6 +694,23 @@ function NexoraShell() {
                   </div>
                 )}
               </div>
+
+              {/* Quick Global Explore hub card */}
+              <button
+                onClick={() => navigateSecondary('global_explore')}
+                className="group w-full text-left rounded-3xl bg-gradient-to-br from-purple-700 via-pink-600 to-orange-500 text-white p-4 shadow-md shadow-orange-500/15 hover:opacity-95 transition-opacity"
+              >
+                <div className="flex items-center justify-between mb-1.5">
+                  <span className="flex items-center gap-2">
+                    <Globe className="w-4 h-4" />
+                    <span className="text-xs font-display font-bold">GLOBAL EXPLORE</span>
+                  </span>
+                  <ArrowUpRight className="w-3.5 h-3.5 opacity-80 group-hover:translate-x-0.5 group-hover:-translate-y-0.5 transition-transform" />
+                </div>
+                <p className="text-xs text-white/90 leading-relaxed">
+                  10 live planetary tools — Weather, Google Maps, 3D Earth, World Clock, AQI, Sun, News &amp; Earth Alerts.
+                </p>
+              </button>
 
               {/* Quick NEXORA UNIVERSE hub card */}
               <button
@@ -566,13 +783,13 @@ function NexoraShell() {
         </div>
       )}
 
-      {/* Mobile Bottom Navigation Bar — Exact primary tabs only */}
+      {/* Mobile Bottom Navigation Bar — Home | Reels | Message | Friends | Profile */}
       <nav
         aria-label="Primary navigation"
         className="lg:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 dark:bg-[#0F121D]/95 backdrop-blur-md border-t border-zinc-200 dark:border-zinc-800 pb-safe"
       >
         <div className="grid grid-cols-5 h-[58px] items-center">
-          {primaryTabs.map((t) => {
+          {mobileBottomTabs.map((t) => {
             const Icon = t.icon;
             const active = !secondary && mainTab === t.id;
             return (
@@ -586,7 +803,7 @@ function NexoraShell() {
                 <Icon className="w-5 h-5" />
                 <span className="text-[10px] font-semibold tracking-tight whitespace-nowrap">{t.label}</span>
                 {t.badge ? (
-                  <span className="absolute top-1.5 right-3 w-2 h-2 rounded-full bg-pink-500" />
+                  <span className="absolute top-1.5 right-5 w-2 h-2 rounded-full bg-pink-500" />
                 ) : null}
               </button>
             );
@@ -625,6 +842,22 @@ function NexoraShell() {
             </div>
 
             <div className="mt-4 space-y-1">
+              <button
+                onClick={() => navigateMain('friends')}
+                className={`w-full min-h-[44px] px-3 rounded-xl text-sm font-medium flex items-center justify-between ${
+                  !secondary && mainTab === 'friends'
+                    ? 'bg-purple-600/10 text-purple-600 dark:text-purple-400'
+                    : 'text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800'
+                }`}
+              >
+                <span className="flex items-center gap-3">
+                  <Users className="w-4 h-4" />
+                  <span>Friends</span>
+                </span>
+                {pendingReqCount > 0 ? (
+                  <span className="font-mono text-xs tabular-nums text-pink-500 font-bold">{pendingReqCount}</span>
+                ) : null}
+              </button>
               {menuItems.map((m) => {
                 const Icon = m.icon;
                 const active = secondary === m.id;
@@ -655,20 +888,24 @@ function NexoraShell() {
 
       {/* Full-Screen NEXORA UNIVERSE Feature Hub */}
       {secondary === 'universe' && (
-        <NexoraUniverseView
-          activeFeatureId={universeFeatureId}
-          onSelectFeature={selectUniverseFeature}
-          onExitUniverse={exitUniverse}
-          onOpenProfile={handleOpenProfile}
-          onStartChat={handleStartChat}
-          onOpenConversation={handleOpenConversation}
-          onSharePostToMessage={handleSharePostToMessage}
-          onOpenSettings={() => navigateSecondary('settings')}
-        />
+        <Suspense fallback={<ViewFallback />}>
+          <NexoraUniverseView
+            activeFeatureId={universeFeatureId}
+            onSelectFeature={selectUniverseFeature}
+            onExitUniverse={exitUniverse}
+            onOpenProfile={handleOpenProfile}
+            onStartChat={handleStartChat}
+            onOpenConversation={handleOpenConversation}
+            onSharePostToMessage={handleSharePostToMessage}
+            onOpenSettings={() => navigateSecondary('settings')}
+          />
+        </Suspense>
       )}
 
       {/* Real WebRTC Audio / Video Call Overlay */}
-      <CallOverlay />
+      <Suspense fallback={null}>
+        <CallOverlay />
+      </Suspense>
 
       {/* Toast Notification */}
       {toast && (
@@ -694,6 +931,7 @@ export default function App() {
     <ErrorBoundary>
       <NexoraProvider>
         <NexoraShell />
+        <OfflineIndicator />
       </NexoraProvider>
     </ErrorBoundary>
   );

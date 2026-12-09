@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="nexora_purple">#7C3AED</color>
+    <color name="nexora_pink">#EC4899</color>
+    <color name="nexora_orange">#F97316</color>
+    <color name="nexora_white">#FFFFFF</color>
+    <color name="nexora_dark_bg">#0B0D14</color>
+    <color name="nexora_dark_surface">#131622</color>
+</resources>

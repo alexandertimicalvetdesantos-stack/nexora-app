@@ -130,6 +130,30 @@ const FutureAcademyProScreen = lazy(() =>
 const MemoryGalaxyScreen = lazy(() =>
   import('./NextGenExpansionScreens').then((m) => ({ default: m.MemoryGalaxyScreen }))
 );
+const CreatorStudio40Suite = lazy(() =>
+  import('./CreatorStudio40').then((m) => ({ default: m.CreatorStudio40Suite }))
+);
+const FriendshipGoalsWidget = lazy(() =>
+  import('./Nexora40Suites').then((m) => ({ default: m.FriendshipGoalsWidget }))
+);
+const MyDigitalWorldPanel = lazy(() =>
+  import('./Nexora40Suites').then((m) => ({ default: m.MyDigitalWorldPanel }))
+);
+const AiContentRecommendationsCard = lazy(() =>
+  import('./Nexora40Suites').then((m) => ({ default: m.AiContentRecommendationsCard }))
+);
+const AiLanguagePracticePanel = lazy(() =>
+  import('./Nexora40Suites').then((m) => ({ default: m.AiLanguagePracticePanel }))
+);
+const MultiplayerMiniGamesPanel = lazy(() =>
+  import('./Nexora40Suites').then((m) => ({ default: m.MultiplayerMiniGamesPanel }))
+);
+const MusicDiscoveryChallengePanel = lazy(() =>
+  import('./Nexora40Suites').then((m) => ({ default: m.MusicDiscoveryChallengePanel }))
+);
+const DigitalTalentShowPanel = lazy(() =>
+  import('./Nexora40Suites').then((m) => ({ default: m.DigitalTalentShowPanel }))
+);
 
 function ScreenLoader() {
   return (
@@ -528,7 +552,13 @@ function DreamBuilderScreen() {
 }
 
 /* ===================== 3. AI CREATOR STUDIO ===================== */
-function AICreatorStudioScreen() {
+function AICreatorStudioScreen({
+  onOpenProfile,
+  onStartChat,
+}: {
+  onOpenProfile: (uid: string) => void;
+  onStartChat: (uid: string) => void;
+}) {
   const { showToast } = useNexora();
   const [mode, setMode] = useState<'caption' | 'hashtags' | 'alt_text' | 'subtitles'>('caption');
   const [seed, setSeed] = useState('');
@@ -618,6 +648,7 @@ function AICreatorStudioScreen() {
         )}
       </div>
 
+      <CreatorStudio40Suite onOpenProfile={onOpenProfile} onStartChat={onStartChat} />
       <CreatorStudioView />
     </div>
   );
@@ -1336,7 +1367,7 @@ function SocialPassportScreen() {
 /* ===================== 11. DIGITAL IDENTITY ===================== */
 function DigitalIdentityScreen({ onOpenSettings }: { onOpenSettings: () => void }) {
   const { user, myProfile, showToast } = useNexora();
-  const [theme, setTheme] = useState<'purple' | 'orange' | 'pink' | 'slate'>(myProfile?.theme || 'purple');
+  const [theme, setTheme] = useState<'purple' | 'orange' | 'pink' | 'slate' | 'aurora' | 'midnight'>(myProfile?.theme || 'purple');
   const [isPrivate, setIsPrivate] = useState(Boolean(myProfile?.isPrivate));
   const [saving, setSaving] = useState(false);
 
@@ -2462,7 +2493,9 @@ export function UniverseFeatureScreenRouter(props: UniverseScreenRouterProps) {
 
       // Creator Universe
       case 'ai-creator-studio':
-        return <AICreatorStudioScreen />;
+        return <AICreatorStudioScreen onOpenProfile={props.onOpenProfile} onStartChat={props.onStartChat} />;
+      case 'creator-studio-40':
+        return <CreatorStudio40Suite onOpenProfile={props.onOpenProfile} onStartChat={props.onStartChat} />;
       case 'dual-creator':
         return <DualCreatorStudioScreen />;
       case 'world-story':
@@ -2476,8 +2509,10 @@ export function UniverseFeatureScreenRouter(props: UniverseScreenRouterProps) {
         return <CreatorPortfolioScreen />;
       case 'smart-post-scheduler':
         return <SmartPostSchedulerScreen />;
+      case 'talent-show':
+        return <DigitalTalentShowPanel />;
 
-      // Learning Universe
+      // Learning Universe & NEXORA 4.0 Suites
       case 'future-academy':
         return <FutureAcademyProScreen />;
       case 'social-missions':
@@ -2488,6 +2523,18 @@ export function UniverseFeatureScreenRouter(props: UniverseScreenRouterProps) {
         return <AchievementCenterScreen />;
       case 'live-quiz-battle':
         return <MultiplayerQuizBattleScreen />;
+      case 'friendship-goals':
+        return <FriendshipGoalsWidget />;
+      case 'my-digital-world':
+        return <MyDigitalWorldPanel onOpenFeature={props.onOpenFeature} />;
+      case 'ai-recommendations':
+        return <AiContentRecommendationsCard />;
+      case 'language-practice':
+        return <AiLanguagePracticePanel />;
+      case 'mini-games':
+        return <MultiplayerMiniGamesPanel />;
+      case 'music-challenge':
+        return <MusicDiscoveryChallengePanel />;
 
       default:
         return (

@@ -23,6 +23,7 @@ import {
   ExternalLink,
   Search,
   Calendar,
+  Upload,
 } from 'lucide-react';
 import {
   collection,
@@ -37,7 +38,7 @@ import {
   serverTimestamp,
 } from 'firebase/firestore';
 import { db, handleFirestoreError, isSafeUrl, OperationType } from '../../lib/firebase';
-import { callNexoraGimini, fetchSportsNews, type SportsNewsArticle } from '../../lib/api';
+import { callNexoraGimini, fetchSportsNews, transcribeAudioWithGemini, type SportsNewsArticle } from '../../lib/api';
 import { useNexora } from '../../context/NexoraContext';
 import { Avatar } from '../Avatar';
 import type { ConversationDoc, MessageDoc, PostDoc } from '../../types';
@@ -280,13 +281,17 @@ export function AIMessageTwinScreen({ onOpenConversation }: { onOpenConversation
   );
 }
 
-/* ===================== VOICE-TO-TEXT MESSENGER (PROTOTYPE — WEB SPEECH API) ===================== */
+/* ===================== VOICE-TO-TEXT & GEMINI AUDIO TRANSCRIPTION ===================== */
 export function VoiceToTextScreen() {
   const { showToast } = useNexora();
   const [transcript, setTranscript] = useState('');
   const [listening, setListening] = useState(false);
+  const [recordingGemini, setRecordingGemini] = useState(false);
+  const [transcribing, setTranscribing] = useState(false);
   const [lang, setLang] = useState('en-US');
   const recRef = useRef<{ stop: () => void } | null>(null);
+  const mediaRecRef = useRef<MediaRecorder | null>(null);
+  const chunksRef = useRef<Blob[]>([]);
 
   const SpeechRecognitionCtor =
     typeof window !== 'undefined'
@@ -302,7 +307,7 @@ export function VoiceToTextScreen() {
       return;
     }
     if (!SpeechRecognitionCtor) {
-      showToast('Web Speech API is not supported in this browser.', 'error');
+      showToast('Live browser dictation is unavailable here—use Gemini Audio Transcribe below!', 'info');
       return;
     }
     const rec = new SpeechRecognitionCtor() as {
@@ -332,15 +337,80 @@ export function VoiceToTextScreen() {
     setListening(true);
   };
 
-  useEffect(() => () => recRef.current?.stop(), []);
+  const transcribeBlob = async (blob: Blob) => {
+    if (blob.size > 7 * 1024 * 1024) {
+      showToast('Audio file must be under 7 MB.', 'error');
+      return;
+    }
+    setTranscribing(true);
+    try {
+      const base64 = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => {
+          const parts = String(reader.result || '').split(',');
+          if (parts.length !== 2) reject(new Error('Invalid audio encoding.'));
+          else resolve(parts[1]);
+        };
+        reader.onerror = () => reject(new Error('Could not read audio file.'));
+        reader.readAsDataURL(blob);
+      });
+      const mimeType = (blob.type || 'audio/webm').split(';')[0];
+      const res = await transcribeAudioWithGemini({
+        data: base64,
+        mimeType,
+        language: lang,
+      });
+      setTranscript((prev) => (prev ? `${prev}\n${res.text}` : res.text));
+      showToast('Transcribed with Gemini Audio!', 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Transcription failed.', 'error');
+    } finally {
+      setTranscribing(false);
+    }
+  };
+
+  const toggleGeminiMic = async () => {
+    if (recordingGemini) {
+      mediaRecRef.current?.stop();
+      setRecordingGemini(false);
+      return;
+    }
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+      showToast('Microphone recording is not supported in this browser.', 'error');
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      chunksRef.current = [];
+      const mr = new MediaRecorder(stream);
+      mr.ondataavailable = (ev) => {
+        if (ev.data.size > 0) chunksRef.current.push(ev.data);
+      };
+      mr.onstop = () => {
+        stream.getTracks().forEach((t) => t.stop());
+        const blob = new Blob(chunksRef.current, { type: mr.mimeType || 'audio/webm' });
+        if (blob.size > 0) void transcribeBlob(blob);
+      };
+      mediaRecRef.current = mr;
+      mr.start();
+      setRecordingGemini(true);
+    } catch {
+      showToast('Microphone access was denied.', 'error');
+    }
+  };
+
+  useEffect(() => () => {
+    recRef.current?.stop();
+    if (mediaRecRef.current?.state === 'recording') mediaRecRef.current.stop();
+  }, []);
 
   return (
     <div className="max-w-2xl mx-auto w-full space-y-5">
       <div className="rounded-3xl bg-white dark:bg-[#131622] border border-zinc-200 dark:border-zinc-800 p-6 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <p className="text-[11px] font-semibold text-orange-600 dark:text-orange-400">Prototype · Web Speech API</p>
-            <h2 className="font-display font-bold text-lg">Voice-to-Text Dictation</h2>
+            <p className="text-[11px] font-semibold text-purple-600 dark:text-purple-400">Live Dictation + Gemini Voice Transcription</p>
+            <h2 className="font-display font-bold text-lg">AI Voice Transcription</h2>
           </div>
           <select
             value={lang}
@@ -355,32 +425,56 @@ export function VoiceToTextScreen() {
           </select>
         </div>
 
-        {!SpeechRecognitionCtor && (
-          <p className="text-xs text-amber-600 dark:text-amber-400">
-            Your current browser does not expose SpeechRecognition. Try Chrome, Edge, Safari, or Android WebView with microphone permission.
-          </p>
-        )}
-
         <textarea
-          rows={5}
+          rows={6}
           value={transcript}
           onChange={(e) => setTranscript(e.target.value)}
-          placeholder="Tap Start Dictation and speak clearly..."
+          placeholder="Record with Gemini Voice Transcribe, upload an audio file, or tap Live Dictation..."
           className="w-full px-4 py-3 rounded-2xl bg-zinc-100 dark:bg-zinc-900 text-sm resize-none"
         />
 
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <button
-            type="button"
-            onClick={toggleListen}
-            disabled={!SpeechRecognitionCtor}
-            className={`min-h-[44px] px-5 rounded-xl text-xs font-display font-semibold inline-flex items-center gap-2 disabled:opacity-40 ${
-              listening ? 'bg-red-600 text-white' : 'nexora-gradient text-white'
-            }`}
-          >
-            {listening ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
-            {listening ? 'Stop Listening' : 'Start Dictation'}
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={toggleGeminiMic}
+              disabled={transcribing}
+              className={`min-h-[42px] px-4 rounded-xl text-xs font-display font-semibold inline-flex items-center gap-2 disabled:opacity-50 ${
+                recordingGemini ? 'bg-red-600 text-white' : 'nexora-gradient text-white'
+              }`}
+            >
+              {transcribing ? <Loader2 className="w-4 h-4 animate-spin" /> : recordingGemini ? <MicOff className="w-4 h-4" /> : <Sparkles className="w-4 h-4" />}
+              {transcribing ? 'Transcribing...' : recordingGemini ? 'Stop & Transcribe' : 'Gemini Mic Record'}
+            </button>
+
+            <label className="min-h-[42px] px-4 rounded-xl border border-zinc-200 dark:border-zinc-700 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer">
+              <Upload className="w-3.5 h-3.5 text-purple-500" />
+              Audio File
+              <input
+                type="file"
+                accept="audio/*"
+                className="hidden"
+                onChange={(e) => {
+                  const f = e.target.files?.[0];
+                  if (f) void transcribeBlob(f);
+                }}
+              />
+            </label>
+
+            {SpeechRecognitionCtor && (
+              <button
+                type="button"
+                onClick={toggleListen}
+                className={`min-h-[42px] px-4 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 border ${
+                  listening ? 'border-red-500 text-red-600' : 'border-zinc-200 dark:border-zinc-700'
+                }`}
+              >
+                {listening ? <MicOff className="w-3.5 h-3.5" /> : <Mic className="w-3.5 h-3.5" />}
+                {listening ? 'Stop Live' : 'Live Speech'}
+              </button>
+            )}
+          </div>
+
           <button
             type="button"
             disabled={!transcript.trim()}
@@ -388,9 +482,9 @@ export function VoiceToTextScreen() {
               navigator.clipboard.writeText(transcript);
               showToast('Transcript copied!', 'success');
             }}
-            className="px-4 py-2.5 rounded-xl border border-zinc-200 dark:border-zinc-700 text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-40"
+            className="min-h-[42px] px-4 rounded-xl border border-zinc-200 dark:border-zinc-700 text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-40"
           >
-            <Copy className="w-3.5 h-3.5" /> Copy Text
+            <Copy className="w-3.5 h-3.5" /> Copy
           </button>
         </div>
       </div>

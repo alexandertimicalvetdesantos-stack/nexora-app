@@ -36,7 +36,7 @@ import {
   increment,
   arrayUnion,
 } from 'firebase/firestore';
-import { db, formatRelativeTime, handleFirestoreError, isSafeUrl, OperationType } from '../lib/firebase';
+import { db, formatFirestoreError, formatRelativeTime, handleFirestoreError, isSafeUrl, OperationType } from '../lib/firebase';
 import { callNexoraGimini } from '../lib/api';
 import { useNexora } from '../context/NexoraContext';
 import { Avatar, VerifiedBadge } from './Avatar';
@@ -384,9 +384,14 @@ export function PostCard({ post, onOpenProfile, onShareToMessage }: PostCardProp
                   {post.isDraft && (
                     <button
                       onClick={async () => {
-                        await updateDoc(doc(db, 'posts', post.id), { isDraft: false, updatedAt: serverTimestamp() });
-                        setMenuOpen(false);
-                        showToast('Draft published!', 'success');
+                        try {
+                          await updateDoc(doc(db, 'posts', post.id), { isDraft: false, updatedAt: serverTimestamp() });
+                          setMenuOpen(false);
+                          showToast('Draft published!', 'success');
+                        } catch (err) {
+                          showToast(formatFirestoreError(err).message, 'error');
+                          handleFirestoreError(err, OperationType.UPDATE, `posts/${post.id}`);
+                        }
                       }}
                       className="w-full px-3.5 py-2 text-left text-purple-600 dark:text-purple-400 hover:bg-zinc-100 dark:hover:bg-zinc-800"
                     >

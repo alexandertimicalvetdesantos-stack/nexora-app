@@ -8,9 +8,12 @@
     --font-mono: 'JetBrains Mono', ui-monospace, monospace;
   }
 
-  html {
+  html, body {
     font-family: var(--font-body);
     scroll-behavior: smooth;
+    overflow-x: hidden;
+    max-width: 100%;
+    -webkit-tap-highlight-color: transparent;
   }
 
   h1, h2, h3, h4, .font-display {
@@ -124,3 +127,50 @@
   animation: nexora-living-shimmer 7s ease infinite;
 }
 
+/* NEXORA 4.0 Animated Profile Frames */
+@keyframes nexora-frame-spin {
+  0% { background-position: 0% 50%; }
+  50% { background-position: 100% 50%; }
+  100% { background-position: 0% 50%; }
+}
+
+.frame-aurora {
+  background: linear-gradient(135deg, #7C3AED, #EC4899, #06B6D4, #7C3AED);
+  background-size: 260% 260%;
+  animation: nexora-frame-spin 4s ease infinite;
+  box-shadow: 0 0 18px rgba(124, 58, 237, 0.35);
+}
+
+.frame-solar {
+  background: linear-gradient(135deg, #F97316, #FACC15, #EC4899, #F97316);
+  background-size: 260% 260%;
+  animation: nexora-frame-spin 3.5s ease infinite;
+  box-shadow: 0 0 18px rgba(249, 115, 22, 0.35);
+}
+
+.frame-prism {
+  background: linear-gradient(135deg, #6366F1, #EC4899, #F97316, #10B981, #6366F1);
+  background-size: 300% 300%;
+  animation: nexora-frame-spin 5s linear infinite;
+  box-shadow: 0 0 20px rgba(236, 72, 153, 0.35);
+}
+
+.frame-cosmos {
+  background: linear-gradient(135deg, #1E1B4B, #7C3AED, #38BDF8, #EC4899);
+  background-size: 240% 240%;
+  animation: nexora-frame-spin 4.5s ease infinite;
+  box-shadow: 0 0 20px rgba(56, 189, 248, 0.35);
+}
+
+/* Accessibility High Contrast Mode */
+.high-contrast {
+  filter: contrast(1.16) saturate(1.06);
+}
+.high-contrast a:focus-visible,
+.high-contrast button:focus-visible,
+.high-contrast input:focus-visible,
+.high-contrast select:focus-visible,
+.high-contrast textarea:focus-visible {
+  outline: 3px solid #7C3AED !important;
+  outline-offset: 2px;
+}

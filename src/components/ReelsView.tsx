@@ -33,7 +33,7 @@ import {
   serverTimestamp,
   increment,
 } from 'firebase/firestore';
-import { db, formatRelativeTime, handleFirestoreError, isSafeUrl, OperationType } from '../lib/firebase';
+import { db, formatFirestoreError, formatRelativeTime, handleFirestoreError, isSafeUrl, OperationType } from '../lib/firebase';
 import { uploadMediaFiles } from '../lib/api';
 import { useNexora } from '../context/NexoraContext';
 import { Avatar, VerifiedBadge } from './Avatar';
@@ -73,16 +73,20 @@ export function ReelsView({ onOpenProfile }: { onOpenProfile: (uid: string) => v
 
   useEffect(() => {
     if (!myUid) return;
+    const loadTimeout = window.setTimeout(() => {
+      setLoading(false);
+    }, 8000);
     const q = query(
       collection(db, 'posts'),
       where('kind', '==', 'reel'),
       where('isDraft', '==', false),
       where('privacy', 'in', ['public', 'friends']),
-      limit(60)
+      limit(25)
     );
     const unsub = onSnapshot(
       q,
       (snap) => {
+        window.clearTimeout(loadTimeout);
         const list = snap.docs
           .map((d) => ({ id: d.id, ...(d.data() as Omit<PostDoc, 'id'>) }))
           .filter((r) => !r.isDraft);
@@ -95,11 +99,15 @@ export function ReelsView({ onOpenProfile }: { onOpenProfile: (uid: string) => v
         setLoading(false);
       },
       (err) => {
+        window.clearTimeout(loadTimeout);
         setLoading(false);
         handleFirestoreError(err, OperationType.LIST, 'posts');
       }
     );
-    return unsub;
+    return () => {
+      window.clearTimeout(loadTimeout);
+      unsub();
+    };
   }, [myUid]);
 
   const currentReel = reels[activeIdx] || null;
@@ -322,9 +330,14 @@ export function ReelsView({ onOpenProfile }: { onOpenProfile: (uid: string) => v
                 {currentReel.authorUid === myUid && (
                   <button
                     onClick={async () => {
-                      await deleteDoc(doc(db, 'posts', currentReel.id));
-                      setActiveIdx(0);
-                      showToast('Reel deleted.', 'info');
+                      try {
+                        await deleteDoc(doc(db, 'posts', currentReel.id));
+                        setActiveIdx(0);
+                        showToast('Reel deleted.', 'info');
+                      } catch (err) {
+                        showToast(formatFirestoreError(err).message, 'error');
+                        handleFirestoreError(err, OperationType.DELETE, `posts/${currentReel.id}`);
+                      }
                     }}
                     className="w-9 h-9 rounded-full bg-black/50 backdrop-blur flex items-center justify-center text-red-400"
                     aria-label="Delete reel"

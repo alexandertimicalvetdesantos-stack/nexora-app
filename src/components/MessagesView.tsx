@@ -38,7 +38,7 @@ import {
   limit,
   serverTimestamp,
 } from 'firebase/firestore';
-import { db, formatLastSeen, formatRelativeTime, handleFirestoreError, isSafeUrl, OperationType } from '../lib/firebase';
+import { db, formatFirestoreError, formatLastSeen, formatRelativeTime, handleFirestoreError, isSafeUrl, OperationType } from '../lib/firebase';
 import { uploadMediaFiles, callNexoraGimini } from '../lib/api';
 import { useNexora } from '../context/NexoraContext';
 import { Avatar } from './Avatar';
@@ -191,13 +191,18 @@ export function MessagesView({
   }) => {
     if (!myUid || !selectedConvId || !activeConv) return;
     if (editingMsg) {
-      await updateDoc(doc(db, 'conversations', selectedConvId, 'messages', editingMsg.id), {
-        text: payload.text.trim().slice(0, 2000),
-        isEdited: true,
-        updatedAt: serverTimestamp(),
-      });
-      setEditingMsg(null);
-      setMsgText('');
+      try {
+        await updateDoc(doc(db, 'conversations', selectedConvId, 'messages', editingMsg.id), {
+          text: payload.text.trim().slice(0, 2000),
+          isEdited: true,
+          updatedAt: serverTimestamp(),
+        });
+        setEditingMsg(null);
+        setMsgText('');
+      } catch (err) {
+        showToast(formatFirestoreError(err).message, 'error');
+        handleFirestoreError(err, OperationType.UPDATE, `conversations/${selectedConvId}/messages/${editingMsg.id}`);
+      }
       return;
     }
 
@@ -367,23 +372,28 @@ export function MessagesView({
       return;
     }
     const members = Array.from(new Set([myUid, ...groupPicked]));
-    const ref = await addDoc(collection(db, 'conversations'), {
-      isGroup: true,
-      title: groupTitle.trim().slice(0, 80) || 'NEXORA Group',
-      members,
-      createdBy: myUid,
-      lastMessageText: 'Group created',
-      lastMessageSenderUid: myUid,
-      theme: 'purple',
-      disappearingSeconds: 0,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-    setSelectedConvId(ref.id);
-    setNewChatOpen(false);
-    setGroupMode(false);
-    setGroupTitle('');
-    setGroupPicked([]);
+    try {
+      const ref = await addDoc(collection(db, 'conversations'), {
+        isGroup: true,
+        title: groupTitle.trim().slice(0, 80) || 'NEXORA Group',
+        members,
+        createdBy: myUid,
+        lastMessageText: 'Group created',
+        lastMessageSenderUid: myUid,
+        theme: 'purple',
+        disappearingSeconds: 0,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      setSelectedConvId(ref.id);
+      setNewChatOpen(false);
+      setGroupMode(false);
+      setGroupTitle('');
+      setGroupPicked([]);
+    } catch (err) {
+      showToast(formatFirestoreError(err).message, 'error');
+      handleFirestoreError(err, OperationType.CREATE, 'conversations');
+    }
   };
 
   return (
@@ -614,10 +624,14 @@ export function MessagesView({
                       onClick={async () => {
                         const keys = Object.keys(CHAT_THEMES);
                         const next = keys[(keys.indexOf(activeConv.theme || 'purple') + 1) % keys.length];
-                        await updateDoc(doc(db, 'conversations', activeConv.id), {
-                          theme: next,
-                          updatedAt: serverTimestamp(),
-                        });
+                        try {
+                          await updateDoc(doc(db, 'conversations', activeConv.id), {
+                            theme: next,
+                            updatedAt: serverTimestamp(),
+                          });
+                        } catch (err) {
+                          showToast(formatFirestoreError(err).message, 'error');
+                        }
                       }}
                       title="Switch chat theme"
                       className="min-h-[40px] min-w-[40px] rounded-xl hover:bg-zinc-100 dark:hover:bg-zinc-800 flex items-center justify-center text-zinc-500"
@@ -760,10 +774,14 @@ export function MessagesView({
                               <button
                                 onClick={async () => {
                                   const next = QUICK_REACTIONS[(QUICK_REACTIONS.indexOf(m.reaction || '') + 1) % QUICK_REACTIONS.length];
-                                  await updateDoc(doc(db, 'conversations', activeConv.id, 'messages', m.id), {
-                                    reaction: next,
-                                    updatedAt: serverTimestamp(),
-                                  });
+                                  try {
+                                    await updateDoc(doc(db, 'conversations', activeConv.id, 'messages', m.id), {
+                                      reaction: next,
+                                      updatedAt: serverTimestamp(),
+                                    });
+                                  } catch (err) {
+                                    showToast(formatFirestoreError(err).message, 'error');
+                                  }
                                 }}
                                 title="React"
                                 className="hover:text-zinc-900 dark:hover:text-white"
@@ -808,11 +826,15 @@ export function MessagesView({
                                   </button>
                                   <button
                                     onClick={async () => {
-                                      await updateDoc(doc(db, 'conversations', activeConv.id, 'messages', m.id), {
-                                        text: '',
-                                        isDeleted: true,
-                                        updatedAt: serverTimestamp(),
-                                      });
+                                      try {
+                                        await updateDoc(doc(db, 'conversations', activeConv.id, 'messages', m.id), {
+                                          text: '',
+                                          isDeleted: true,
+                                          updatedAt: serverTimestamp(),
+                                        });
+                                      } catch (err) {
+                                        showToast(formatFirestoreError(err).message, 'error');
+                                      }
                                     }}
                                     title="Delete"
                                     className="hover:text-red-500"

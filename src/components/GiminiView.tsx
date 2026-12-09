@@ -302,7 +302,7 @@ function serializeChatSafe(messages: ChatMessage[]): string {
 export function GiminiView() {
   const { user, myProfile, isAdmin } = useNexora();
   const uid = user?.uid || 'guest';
-  const canSyncFirestore = Boolean(user && user.emailVerified);
+  const canSyncFirestore = Boolean(user);
   const firstName = (myProfile?.displayName || user?.displayName || '').trim().split(/\s+/)[0] || '';
 
   // Conversations

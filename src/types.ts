@@ -3,6 +3,7 @@ export type MainTab = 'home' | 'reels' | 'message' | 'friends' | 'profile';
 export type SecondaryView =
   | null
   | 'universe'
+  | 'global_explore'
   | 'explore'
   | 'notifications'
   | 'gimini'
@@ -30,18 +31,46 @@ export interface MusicTrack {
   releaseDate?: string;
 }
 
+export interface StoryHighlight {
+  id: string;
+  title: string;
+  coverUrl?: string;
+  gradient?: string;
+  storyIds: string[];
+  createdAtMs: number;
+}
+
 export interface Profile {
   uid: string;
   username: string;
   displayName: string;
   bio?: string;
+  education?: string;
+  workplace?: string;
+  hometown?: string;
+  interests?: string[];
+  socialLinks?: {
+    github?: string;
+    instagram?: string;
+    x?: string;
+    linkedin?: string;
+    youtube?: string;
+  };
   location?: string;
   website?: string;
   photoURL?: string;
   coverURL?: string;
   isPrivate: boolean;
+  visibility?: 'public' | 'friends' | 'private';
+  friendsListPrivacy?: 'public' | 'friends' | 'private';
+  activityVisibility?: 'public' | 'friends' | 'private';
+  pinnedPostId?: string;
+  featuredPostIds?: string[];
+  highlights?: StoryHighlight[];
+  profileFrame?: 'none' | 'aurora' | 'solar' | 'prism' | 'cosmos';
+  profileTrack?: MusicTrack | null;
   isVerified: boolean;
-  theme: 'purple' | 'orange' | 'pink' | 'slate';
+  theme: 'purple' | 'orange' | 'pink' | 'slate' | 'aurora' | 'midnight';
   friendsCount: number;
   hideActivityStatus: boolean;
   lastSeenAt?: unknown;
@@ -56,10 +85,13 @@ export interface UserPrivate {
   quietMode?: boolean;
   focusMode?: boolean;
   reducedMotion?: boolean;
+  highContrast?: boolean;
+  screenReaderHints?: boolean;
   fontSize?: 'sm' | 'md' | 'lg';
   friendRequestPermission?: 'everyone' | 'friends_of_friends';
   messagePrivacy?: 'everyone' | 'friends';
   notificationSound?: boolean;
+  notificationTone?: 'chime' | 'pulse' | 'soft' | 'arcade';
   hiddenPostIds?: string[];
   createdAt?: unknown;
   updatedAt?: unknown;

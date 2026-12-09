@@ -16,6 +16,7 @@ import {
   type AiKnowledgeEntry,
   type NormalizedAiError,
 } from './server/aiEngine.ts';
+import { registerGlobalRoutes } from './server/globalRoutes.ts';
 
 const PORT = 3000;
 const ADMIN_EMAIL = 'alexandertimicalvetdesantos@gmail.com';
@@ -590,6 +591,45 @@ async function startServer() {
   app.post('/api/ai/gimini', requireAuth, handleGeminiRequest);
   app.post('/api/ai/gemini', requireAuth, handleGeminiRequest);
 
+  app.post('/api/ai/transcribe', requireAuth, async (req: AuthedRequest, res: Response) => {
+    const uid = req.user?.uid || 'anon';
+    const audioBase64 = typeof req.body?.data === 'string' ? req.body.data : '';
+    const mimeType = typeof req.body?.mimeType === 'string' ? req.body.mimeType : 'audio/webm';
+    const language = typeof req.body?.language === 'string' ? req.body.language : 'auto';
+    const prompt = typeof req.body?.prompt === 'string' ? req.body.prompt : undefined;
+
+    if (!audioBase64.trim()) {
+      res.status(400).json({
+        ok: false,
+        error: 'Audio data is required.',
+        code: 'INVALID_REQUEST',
+        retryable: false,
+      });
+      return;
+    }
+
+    try {
+      const result = await aiEngine.transcribeAudio({
+        uid,
+        mimeType,
+        base64Data: audioBase64,
+        language,
+        prompt,
+      });
+      res.status(200).json({ ok: true, ...result });
+    } catch (error) {
+      const e = error as NormalizedAiError & Error;
+      const status = typeof e.status === 'number' && e.status >= 400 && e.status <= 599 ? e.status : 500;
+      res.status(status).json({
+        ok: false,
+        error: e.message || 'Audio transcription failed.',
+        code: e.code || 'TRANSCRIBE_ERROR',
+        status,
+        retryable: e.retryable ?? status >= 500,
+      });
+    }
+  });
+
   app.get('/api/ai/knowledge', requireAuth, (_req: AuthedRequest, res: Response) => {
     res.status(200).json({ ok: true, entries: aiEngine.getKnowledgeBase() });
   });
@@ -1093,6 +1133,9 @@ async function startServer() {
       });
     }
   });
+
+  // Register NEXORA 10 Global Features API routes (Weather, Air Quality, Sun, Countries, News, Alerts)
+  registerGlobalRoutes(app);
 
   // Ensure unmatched /api/* routes ALWAYS return JSON (never HTML index.html)
   app.use('/api', (req: Request, res: Response) => {

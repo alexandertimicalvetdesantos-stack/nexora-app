@@ -849,7 +849,7 @@ ${langDirective}
         webSearch: true,
         multilingual: true,
         vision: true,
-        audio: false,
+        audio: true,
       },
       testedAt: st.testedAt,
       lastSuccessAt: st.lastSuccessAt,
@@ -886,6 +886,7 @@ ${langDirective}
         '/api/ai/stream',
         '/api/ai/gemini',
         '/api/ai/gimini',
+        '/api/ai/transcribe',
         '/api/ai/status',
         '/api/ai/test',
         '/api/ai/knowledge',
@@ -973,6 +974,88 @@ ${langDirective}
 
   public async generateResponse(req: AiRequestOptions): Promise<AiResponseResult> {
     return this.execute(req, false, {});
+  }
+
+  public async transcribeAudio(req: {
+    uid: string;
+    mimeType: string;
+    base64Data: string;
+    language?: string;
+    prompt?: string;
+  }): Promise<{
+    text: string;
+    model: string;
+    latencyMs: number;
+    userUsage: UserUsageSnapshot;
+  }> {
+    const startedAt = Date.now();
+    const cleanData = String(req.base64Data || '').replace(/^data:[^;]+;base64,/, '').trim();
+    const mimeType = String(req.mimeType || 'audio/webm').split(';')[0].trim().toLowerCase();
+    const allowedMimes = new Set([
+      'audio/webm',
+      'audio/mp3',
+      'audio/mpeg',
+      'audio/mp4',
+      'audio/m4a',
+      'audio/ogg',
+      'audio/wav',
+      'audio/wave',
+      'audio/x-wav',
+      'audio/aac',
+      'audio/flac',
+    ]);
+    if (!cleanData || cleanData.length > 11_000_000) {
+      throw Object.assign(new Error('Audio payload missing or exceeds ~8 MB limit.'), {
+        status: 400,
+        code: 'INVALID_AUDIO',
+        retryable: false,
+      });
+    }
+    if (!allowedMimes.has(mimeType)) {
+      throw Object.assign(new Error(`Unsupported audio MIME type: ${mimeType}`), {
+        status: 400,
+        code: 'UNSUPPORTED_AUDIO_TYPE',
+        retryable: false,
+      });
+    }
+
+    const userUsage = this.enforceRateAndCostLimits(req.uid);
+    const ai = createGeminiClient();
+    const langHint = req.language && req.language !== 'auto' ? ` Expected language: ${req.language}.` : '';
+    const customInstruction = req.prompt?.trim()
+      ? req.prompt.trim().slice(0, 400)
+      : `Transcribe this audio accurately word-for-word without commentary.${langHint}`;
+
+    try {
+      const response = await ai.models.generateContent({
+        model: 'gemini-3.5-transcribe',
+        contents: {
+          parts: [
+            {
+              inlineData: {
+                mimeType,
+                data: cleanData,
+              },
+            },
+            { text: customInstruction },
+          ],
+        },
+      });
+      const text = (response.text || '').trim();
+      const latencyMs = Date.now() - startedAt;
+      if (!text) {
+        throw Object.assign(new Error('No speech could be detected in this audio.'), {
+          status: 422,
+          code: 'EMPTY_TRANSCRIPT',
+        });
+      }
+      this.recordSuccess('gemini-3.5-transcribe', latencyMs, latencyMs, 320, estimateTokens(text));
+      return { text, model: 'gemini-3.5-transcribe', latencyMs, userUsage };
+    } catch (err) {
+      const norm = classifyGeminiError(err);
+      this.recordProviderError('gemini', norm);
+      throw Object.assign(new Error(norm.message), norm);
+    }
   }
 
   private async execute(

@@ -1,21 +1,55 @@
 {
   "entities": {
+    "AdminRecord": {
+      "title": "AdminRecord",
+      "description": "Administrator authorization marker keyed by Firebase Auth UID.",
+      "type": "object",
+      "properties": {
+        "email": { "type": "string", "format": "email", "maxLength": 254 },
+        "role": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["role"]
+    },
+    "UsernameReservation": {
+      "title": "UsernameReservation",
+      "description": "Public handle uniqueness reservation keyed by lowercase username.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "createdAt"]
+    },
     "Profile": {
       "title": "Profile",
-      "description": "Public user profile isolated from PII (no email or private settings). Uses friend count only (no followers/following).",
+      "description": "Public user profile isolated from PII (no email or private settings). Uses mutual friend count only (no followers/following).",
       "type": "object",
       "properties": {
         "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "username": { "type": "string", "minLength": 2, "maxLength": 40, "pattern": "^[a-z0-9_.]+$" },
         "displayName": { "type": "string", "minLength": 1, "maxLength": 80 },
         "bio": { "type": "string", "maxLength": 300 },
+        "education": { "type": "string", "maxLength": 140 },
+        "workplace": { "type": "string", "maxLength": 140 },
+        "hometown": { "type": "string", "maxLength": 100 },
+        "interests": { "type": "array" },
         "location": { "type": "string", "maxLength": 100 },
         "website": { "type": "string", "maxLength": 200 },
+        "socialLinks": { "type": "object" },
         "photoURL": { "type": "string", "maxLength": 500 },
         "coverURL": { "type": "string", "maxLength": 500 },
         "isPrivate": { "type": "boolean" },
         "isVerified": { "type": "boolean" },
-        "theme": { "type": "string", "enum": ["purple", "orange", "pink", "slate"] },
+        "theme": { "type": "string", "enum": ["purple", "orange", "pink", "slate", "aurora", "midnight"] },
+        "visibility": { "type": "string", "enum": ["public", "friends", "private"] },
+        "friendsListPrivacy": { "type": "string", "enum": ["public", "friends", "private"] },
+        "activityVisibility": { "type": "string", "enum": ["public", "friends", "private"] },
+        "pinnedPostId": { "type": "string", "maxLength": 128 },
+        "featuredPostIds": { "type": "array" },
+        "highlights": { "type": "array" },
+        "profileFrame": { "type": "string", "enum": ["none", "aurora", "solar", "prism", "cosmos"] },
+        "profileTrack": { "type": "object" },
         "friendsCount": { "type": "integer" },
         "hideActivityStatus": { "type": "boolean" },
         "lastSeenAt": { "type": "string", "format": "date-time" },
@@ -35,10 +69,13 @@
         "quietMode": { "type": "boolean" },
         "focusMode": { "type": "boolean" },
         "reducedMotion": { "type": "boolean" },
+        "highContrast": { "type": "boolean" },
+        "screenReaderHints": { "type": "boolean" },
         "fontSize": { "type": "string", "enum": ["sm", "md", "lg"] },
         "friendRequestPermission": { "type": "string", "enum": ["everyone", "friends_of_friends"] },
         "messagePrivacy": { "type": "string", "enum": ["everyone", "friends"] },
         "notificationSound": { "type": "boolean" },
+        "notificationTone": { "type": "string", "enum": ["chime", "pulse", "soft", "arcade"] },
         "hiddenPostIds": { "type": "array" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
@@ -126,6 +163,18 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["authorUid", "kind", "caption", "mediaUrls", "privacy", "isDraft", "likesCount", "commentsCount", "repostsCount", "savesCount", "createdAt", "updatedAt"]
+    },
+    "Bookmark": {
+      "title": "Bookmark",
+      "description": "Saved post bookmark keyed by {uid}__{postId}.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "postId": { "type": "string", "maxLength": 128 },
+        "collectionName": { "type": "string", "maxLength": 80 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "postId", "createdAt"]
     },
     "Story": {
       "title": "Story",
@@ -286,9 +335,115 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["uid", "trackId", "title", "artist", "kind", "updatedAt"]
+    },
+    "SportsPrediction": {
+      "title": "SportsPrediction",
+      "description": "User sports match pick keyed by {uid}__{matchId}.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "matchId": { "type": "string", "maxLength": 80 },
+        "pick": { "type": "string", "maxLength": 40 },
+        "league": { "type": "string", "maxLength": 80 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "matchId", "pick", "updatedAt"]
+    },
+    "UniverseRoom": {
+      "title": "UniverseRoom",
+      "description": "Collaborative NEXORA Universe study/creative whiteboard room.",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string", "maxLength": 100 },
+        "mode": { "type": "string", "enum": ["notes", "whiteboard", "study"] },
+        "privacy": { "type": "string", "enum": ["public", "friends"] },
+        "creatorUid": { "type": "string", "maxLength": 128 },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["title", "mode", "privacy", "creatorUid", "createdAt"]
+    },
+    "UniverseEntry": {
+      "title": "UniverseEntry",
+      "description": "Post, card, or doodle entry inside a UniverseRoom.",
+      "type": "object",
+      "properties": {
+        "authorUid": { "type": "string", "maxLength": 128 },
+        "content": { "type": "string", "maxLength": 1200 },
+        "color": { "type": "string", "maxLength": 30 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["authorUid", "content", "createdAt"]
+    },
+    "SharedAlbum": {
+      "title": "SharedAlbum",
+      "description": "Collaborative photo & media album shared with mutual friends.",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string", "maxLength": 100 },
+        "creatorUid": { "type": "string", "maxLength": 128 },
+        "members": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["title", "creatorUid", "members", "createdAt"]
+    },
+    "SharedAlbumItem": {
+      "title": "SharedAlbumItem",
+      "description": "Media item posted into a shared album.",
+      "type": "object",
+      "properties": {
+        "uploaderUid": { "type": "string", "maxLength": 128 },
+        "mediaUrl": { "type": "string", "maxLength": 500 },
+        "caption": { "type": "string", "maxLength": 240 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uploaderUid", "mediaUrl", "createdAt"]
+    },
+    "TimeCapsule": {
+      "title": "TimeCapsule",
+      "description": "Scheduled unlock memory capsule authored by a user.",
+      "type": "object",
+      "properties": {
+        "authorUid": { "type": "string", "maxLength": 128 },
+        "title": { "type": "string", "maxLength": 120 },
+        "message": { "type": "string", "maxLength": 1500 },
+        "unlockAtMs": { "type": "integer" },
+        "privacy": { "type": "string", "enum": ["private", "friends"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["authorUid", "title", "unlockAtMs", "privacy", "createdAt"]
+    },
+    "UserVaultItem": {
+      "title": "UserVaultItem",
+      "description": "Private owner-only vault record (including Google Gemini chat sessions).",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "kind": { "type": "string", "maxLength": 40 },
+        "title": { "type": "string", "maxLength": 160 },
+        "payloadJson": { "type": "string", "maxLength": 120000 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "kind", "title", "updatedAt"]
+    },
+    "LocationShare": {
+      "title": "LocationShare",
+      "description": "Opt-in live location & visibility document keyed by owner UID.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "lat": { "type": "number" },
+        "lng": { "type": "number" },
+        "label": { "type": "string", "maxLength": 120 },
+        "visibility": { "type": "string", "enum": ["off", "friends", "public"] },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "visibility", "updatedAt"]
     }
   },
   "firestore": {
+    "/admins/{uid}": { "schema": "AdminRecord", "description": "Verified administrator UID registry." },
+    "/usernames/{username}": { "schema": "UsernameReservation", "description": "Unique lowercase username lookup records." },
     "/profiles/{uid}": { "schema": "Profile", "description": "Public user profiles (PII-free)." },
     "/users/{uid}": { "schema": "UserPrivate", "description": "Private user account data and settings." },
     "/friendRequests/{requestId}": { "schema": "FriendRequest", "description": "Pending and historical friend requests." },
@@ -296,6 +451,7 @@
     "/blocks/{blockId}": { "schema": "BlockRecord", "description": "Blocked and restricted users." },
     "/notes/{noteId}": { "schema": "Note", "description": "NEXORA Share Notes." },
     "/posts/{postId}": { "schema": "Post", "description": "Posts and vertical Reels." },
+    "/bookmarks/{bookmarkId}": { "schema": "Bookmark", "description": "User saved post bookmarks." },
     "/stories/{storyId}": { "schema": "Story", "description": "24-hour Stories and Highlights." },
     "/conversations/{conversationId}": { "schema": "Conversation", "description": "1:1 and group chat threads." },
     "/conversations/{conversationId}/messages/{messageId}": { "schema": "Message", "description": "Messages inside a conversation." },
@@ -304,6 +460,14 @@
     "/communities/{communityId}": { "schema": "Community", "description": "Public and private communities." },
     "/events/{eventId}": { "schema": "EventItem", "description": "Live rooms and scheduled events." },
     "/reports/{reportId}": { "schema": "Report", "description": "Moderation reports." },
-    "/musicFavorites/{favId}": { "schema": "MusicFavorite", "description": "User favorite and recently played music." }
+    "/musicFavorites/{favId}": { "schema": "MusicFavorite", "description": "User favorite and recently played music." },
+    "/sportsPredictions/{predId}": { "schema": "SportsPrediction", "description": "User sports match picks." },
+    "/universeRooms/{roomId}": { "schema": "UniverseRoom", "description": "Collaborative NEXORA Universe spaces." },
+    "/universeRooms/{roomId}/entries/{entryId}": { "schema": "UniverseEntry", "description": "Entries inside a Universe room." },
+    "/sharedAlbums/{albumId}": { "schema": "SharedAlbum", "description": "Shared friend photo/media albums." },
+    "/sharedAlbums/{albumId}/items/{itemId}": { "schema": "SharedAlbumItem", "description": "Items inside a shared album." },
+    "/timeCapsules/{capsuleId}": { "schema": "TimeCapsule", "description": "Scheduled memory capsules." },
+    "/userVault/{uid}/items/{itemId}": { "schema": "UserVaultItem", "description": "Private owner-only vault documents and AI chat logs." },
+    "/locationShares/{uid}": { "schema": "LocationShare", "description": "Opt-in live location sharing records." }
   }
 }

@@ -141,30 +141,38 @@ export function HomeFeedView({
       setLoadingPosts(false);
     };
 
+    const loadTimeout = window.setTimeout(() => {
+      setLoadingPosts(false);
+    }, 8000);
+
     const unsubSharedPosts = onSnapshot(
       query(
         collection(db, 'posts'),
         where('isDraft', '==', false),
         where('privacy', 'in', ['public', 'friends']),
-        limit(100)
+        limit(40)
       ),
       (snap) => {
+        window.clearTimeout(loadTimeout);
         sharedPosts = snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<PostDoc, 'id'>) }));
         mergeAndSort();
       },
       (err) => {
+        window.clearTimeout(loadTimeout);
         setLoadingPosts(false);
         handleFirestoreError(err, OperationType.LIST, 'posts');
       }
     );
 
     const unsubOwnPosts = onSnapshot(
-      query(collection(db, 'posts'), where('authorUid', '==', myUid), limit(80)),
+      query(collection(db, 'posts'), where('authorUid', '==', myUid), limit(30)),
       (snap) => {
+        window.clearTimeout(loadTimeout);
         ownPosts = snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<PostDoc, 'id'>) }));
         mergeAndSort();
       },
       (err) => {
+        window.clearTimeout(loadTimeout);
         setLoadingPosts(false);
         handleFirestoreError(err, OperationType.LIST, 'posts');
       }
@@ -191,7 +199,7 @@ export function HomeFeedView({
       query(
         collection(db, 'stories'),
         where('privacy', 'in', ['public', 'friends', 'close_friends']),
-        limit(80)
+        limit(35)
       ),
       (snap) => {
         sharedStories = snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<StoryDoc, 'id'>) }));
@@ -201,7 +209,7 @@ export function HomeFeedView({
     );
 
     const unsubOwnStories = onSnapshot(
-      query(collection(db, 'stories'), where('authorUid', '==', myUid), limit(40)),
+      query(collection(db, 'stories'), where('authorUid', '==', myUid), limit(25)),
       (snap) => {
         ownStories = snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<StoryDoc, 'id'>) }));
         mergeStories();

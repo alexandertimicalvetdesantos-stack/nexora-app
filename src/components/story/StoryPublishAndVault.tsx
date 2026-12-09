@@ -37,7 +37,7 @@ import {
   where,
   limit,
 } from 'firebase/firestore';
-import { db, formatRelativeTime, handleFirestoreError, isSafeUrl, OperationType } from '../../lib/firebase';
+import { db, formatFirestoreError, formatRelativeTime, handleFirestoreError, isSafeUrl, OperationType } from '../../lib/firebase';
 import { useNexora } from '../../context/NexoraContext';
 import { Avatar } from '../Avatar';
 import {
@@ -920,11 +920,16 @@ export function StoryVaultPanel({
                               <button
                                 type="button"
                                 onClick={async () => {
-                                  await updateDoc(doc(db, 'stories', st.id), {
-                                    isHighlight: !st.isHighlight,
-                                    highlightTitle: !st.isHighlight ? (newHighlightName.trim() || 'Highlights') : '',
-                                  });
-                                  showToast(st.isHighlight ? 'Removed from Highlights.' : 'Pinned to Highlights!', 'success');
+                                  try {
+                                    await updateDoc(doc(db, 'stories', st.id), {
+                                      isHighlight: !st.isHighlight,
+                                      highlightTitle: !st.isHighlight ? (newHighlightName.trim() || 'Highlights').slice(0, 40) : '',
+                                    });
+                                    showToast(st.isHighlight ? 'Removed from Highlights.' : 'Pinned to Highlights!', 'success');
+                                  } catch (err) {
+                                    showToast(formatFirestoreError(err).message, 'error');
+                                    handleFirestoreError(err, OperationType.UPDATE, `stories/${st.id}`);
+                                  }
                                 }}
                                 className="p-1 rounded bg-white/15 hover:bg-amber-500/40"
                                 title="Toggle Highlight"
@@ -934,8 +939,13 @@ export function StoryVaultPanel({
                               <button
                                 type="button"
                                 onClick={async () => {
-                                  await deleteDoc(doc(db, 'stories', st.id));
-                                  showToast('Story deleted permanently.', 'info');
+                                  try {
+                                    await deleteDoc(doc(db, 'stories', st.id));
+                                    showToast('Story deleted permanently.', 'info');
+                                  } catch (err) {
+                                    showToast(formatFirestoreError(err).message, 'error');
+                                    handleFirestoreError(err, OperationType.DELETE, `stories/${st.id}`);
+                                  }
                                 }}
                                 className="p-1 rounded bg-rose-500/30"
                                 title="Delete"

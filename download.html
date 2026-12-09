@@ -1,18 +1,133 @@
 <!doctype html>
-<html>
+<html lang="en">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Download NEXORA</title>
+  <title>Get NEXORA for Android &amp; Web</title>
+  <link rel="manifest" href="/manifest.json">
+  <meta name="theme-color" content="#7C3AED">
   <style>
-    body{font-family:sans-serif;text-align:center;background:#1a1030;color:#fff;padding:40px 20px}
-    h1{font-size:32px}
-    a.btn{display:inline-block;margin-top:30px;padding:18px 40px;background:#ff5500;color:#fff;border-radius:40px;font-size:20px;font-weight:bold;text-decoration:none}
+    :root {
+      color-scheme: dark;
+    }
+    * {
+      box-sizing: border-box;
+    }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: radial-gradient(circle at top right, #7C3AED33, transparent 45%),
+                  radial-gradient(circle at bottom left, #EC489933, transparent 45%),
+                  #0B0D14;
+      color: #FFFFFF;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px 16px;
+    }
+    .card {
+      width: 100%;
+      max-width: 520px;
+      background: #131622;
+      border: 1px solid rgba(255, 255, 255, 0.1);
+      border-radius: 28px;
+      padding: 32px 24px;
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
+    }
+    .logo {
+      width: 64px;
+      height: 64px;
+      border-radius: 18px;
+      background: linear-gradient(135deg, #7C3AED, #EC4899, #F97316);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-weight: 900;
+      font-size: 28px;
+      margin-bottom: 18px;
+    }
+    h1 {
+      margin: 0;
+      font-size: 28px;
+      letter-spacing: -0.02em;
+    }
+    .tagline {
+      margin: 6px 0 20px;
+      color: #C4B5FD;
+      font-size: 14px;
+      font-weight: 600;
+    }
+    .section {
+      background: rgba(255, 255, 255, 0.04);
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      border-radius: 18px;
+      padding: 16px;
+      margin-bottom: 14px;
+    }
+    .section h2 {
+      margin: 0 0 8px;
+      font-size: 15px;
+      color: #FFFFFF;
+    }
+    .section p, .section li {
+      margin: 0;
+      font-size: 13px;
+      line-height: 1.55;
+      color: #CBD5E1;
+    }
+    .section ol {
+      margin: 8px 0 0;
+      padding-left: 18px;
+    }
+    .btn {
+      display: block;
+      width: 100%;
+      text-align: center;
+      margin-top: 18px;
+      padding: 14px 20px;
+      border-radius: 16px;
+      background: linear-gradient(135deg, #7C3AED, #EC4899, #F97316);
+      color: #FFFFFF;
+      font-weight: 700;
+      font-size: 15px;
+      text-decoration: none;
+    }
+    .code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      background: rgba(124, 58, 237, 0.18);
+      padding: 2px 6px;
+      border-radius: 6px;
+      color: #DDD6FE;
+      font-size: 12px;
+    }
   </style>
 </head>
 <body>
-  <h1>NEXORA</h1>
-  <p>Download NEXORA for Android</p>
-  <a class="btn" href="/NEXORA.apk" download>Download NEXORA</a>
+  <main class="card">
+    <div class="logo">N</div>
+    <h1>NEXORA</h1>
+    <p class="tagline">Connect. Create. Share. Discover.</p>
+
+    <section class="section">
+      <h2>1. Install Instantly on Android (PWA)</h2>
+      <p>NEXORA runs directly as an installable Android web app synced with Firebase project <span class="code">nexora-fcae5</span>:</p>
+      <ol>
+        <li>Open NEXORA in Chrome or Edge on Android.</li>
+        <li>Tap the browser menu (⋮) and select <strong>Install app</strong> or <strong>Add to Home screen</strong>.</li>
+      </ol>
+      <a class="btn" href="/">Open NEXORA Web App</a>
+    </section>
+
+    <section class="section">
+      <h2>2. Build Native Android APK / Play Store AAB</h2>
+      <p>
+        The native Kotlin + Jetpack Compose project (<span class="code">com.nexora.social</span>) lives in the repository's
+        <span class="code">android/</span> folder. Open it in Android Studio, add <span class="code">google-services.json</span> for
+        <span class="code">nexora-fcae5</span>, and run <span class="code">./gradlew assembleRelease</span> (APK) or
+        <span class="code">./gradlew bundleRelease</span> (AAB).
+      </p>
+    </section>
+  </main>
 </body>
 </html>

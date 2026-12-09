@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { BadgeCheck } from 'lucide-react';
 import { isSafeUrl } from '../lib/firebase';
+import type { Profile } from '../types';
 
 interface AvatarProps {
   src?: string;
@@ -9,6 +10,7 @@ interface AvatarProps {
   isOnline?: boolean;
   showStatus?: boolean;
   ring?: boolean;
+  frame?: Profile['profileFrame'];
   className?: string;
   onClick?: () => void;
 }
@@ -31,6 +33,13 @@ const DOT_MAP = {
   '2xl': 'w-5 h-5 border-[3px]',
 };
 
+const FRAME_CLASS_MAP: Record<Exclude<NonNullable<Profile['profileFrame']>, 'none'>, string> = {
+  aurora: 'p-[3px] frame-aurora',
+  solar: 'p-[3px] frame-solar',
+  prism: 'p-[3px] frame-prism',
+  cosmos: 'p-[3px] frame-cosmos',
+};
+
 export function Avatar({
   src,
   name = 'N',
@@ -38,6 +47,7 @@ export function Avatar({
   isOnline = false,
   showStatus = false,
   ring = false,
+  frame = 'none',
   className = '',
   onClick,
 }: AvatarProps) {
@@ -50,17 +60,19 @@ export function Avatar({
     .join('') || 'N';
 
   const validSrc = !failed && isSafeUrl(src) ? src : undefined;
+  const activeFrameClass = frame && frame !== 'none' ? FRAME_CLASS_MAP[frame] : ring ? 'p-[2px] nexora-ring' : '';
+  const hasBorderMask = Boolean(activeFrameClass);
 
   return (
     <div
       onClick={onClick}
-      className={`relative inline-flex shrink-0 rounded-full ${ring ? 'p-[2px] nexora-ring' : ''} ${
+      className={`relative inline-flex shrink-0 rounded-full ${activeFrameClass} ${
         onClick ? 'cursor-pointer' : ''
       } ${className}`}
     >
       <div
         className={`${SIZE_MAP[size]} rounded-full overflow-hidden flex items-center justify-center font-display font-bold select-none ${
-          ring ? 'border-2 border-white dark:border-[#0B0D14]' : ''
+          hasBorderMask ? 'border-2 border-white dark:border-[#0B0D14]' : ''
         } ${
           validSrc
             ? 'bg-zinc-200 dark:bg-zinc-800'

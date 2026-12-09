@@ -58,7 +58,7 @@ function getMs(ts: unknown): number {
 interface VaultItemDoc {
   id: string;
   uid: string;
-  kind: 'task' | 'parallel_life' | 'academy_lesson' | 'dream';
+  kind: 'task' | 'parallel_life' | 'academy_lesson' | 'dream' | 'planner' | 'study_schedule' | 'friendship_goal';
   title: string;
   payloadJson: string;
   createdAt?: unknown;
@@ -356,11 +356,21 @@ export function AiPersonalAssistantScreen() {
   const { user, myProfile, showToast } = useNexora();
   const myUid = user?.uid || '';
   const { items: tasks, loading } = useUserVault(myUid, 'task');
+  const { items: plans } = useUserVault(myUid, 'planner');
+  const { items: studySchedules } = useUserVault(myUid, 'study_schedule');
+
+  const [modeTab, setModeTab] = useState<'tasks' | 'planner' | 'study'>('tasks');
   const [title, setTitle] = useState('');
   const [priority, setPriority] = useState<'low' | 'medium' | 'high'>('medium');
   const [coachPrompt, setCoachPrompt] = useState('');
   const [coachReply, setCoachReply] = useState('');
   const [streaming, setStreaming] = useState(false);
+  const [plannerGoal, setPlannerGoal] = useState('');
+  const [plannerOut, setPlannerOut] = useState('');
+  const [studySubject, setStudySubject] = useState('');
+  const [studyHours, setStudyHours] = useState('2 hours/day');
+  const [studyOut, setStudyOut] = useState('');
+  const [planBusy, setPlanBusy] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
 
   const parsePayload = (raw: string): TaskPayload => {
@@ -426,161 +436,365 @@ export function AiPersonalAssistantScreen() {
     }
   };
 
+  const generateDailyPlan = async () => {
+    if (!myUid || !plannerGoal.trim() || planBusy) return;
+    setPlanBusy(true);
+    setPlannerOut('');
+    try {
+      const openTasks = tasks.filter((t) => !parsePayload(t.payloadJson).done).slice(0, 8).map((t) => t.title).join(', ');
+      const res = await streamNexoraAI({
+        mode: 'chat',
+        prompt: `Create a realistic time-blocked AI Daily Planner for ${myProfile?.displayName || 'the user'}.
+Main goal today: ${plannerGoal.trim()}
+Open tasks: ${openTasks || 'General productivity'}
+Structure cleanly into Morning, Afternoon, Evening, and Break Checkpoints.`,
+        onToken: (_d, full) => setPlannerOut(full),
+      });
+      await addDoc(collection(db, 'userVault', myUid, 'items'), {
+        uid: myUid,
+        kind: 'planner',
+        title: plannerGoal.trim().slice(0, 160),
+        payloadJson: JSON.stringify({ text: res.text }),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      setPlannerGoal('');
+      showToast('Daily plan saved to your vault!', 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Planner failed.', 'error');
+    } finally {
+      setPlanBusy(false);
+    }
+  };
+
+  const generateStudySchedule = async () => {
+    if (!myUid || !studySubject.trim() || planBusy) return;
+    setPlanBusy(true);
+    setStudyOut('');
+    try {
+      const res = await streamNexoraAI({
+        mode: 'chat',
+        prompt: `Build a 7-day AI Study Schedule for "${studySubject.trim()}" at ${studyHours}.
+Include daily topics, active recall checkpoints, and short review sessions.`,
+        onToken: (_d, full) => setStudyOut(full),
+      });
+      await addDoc(collection(db, 'userVault', myUid, 'items'), {
+        uid: myUid,
+        kind: 'study_schedule',
+        title: `${studySubject.trim()} (${studyHours})`.slice(0, 160),
+        payloadJson: JSON.stringify({ text: res.text }),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      setStudySubject('');
+      showToast('Study schedule saved!', 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Study planner failed.', 'error');
+    } finally {
+      setPlanBusy(false);
+    }
+  };
+
   const doneCount = tasks.filter((t) => parsePayload(t.payloadJson).done).length;
 
   return (
-    <div className="max-w-5xl mx-auto w-full grid grid-cols-1 lg:grid-cols-2 gap-4">
-      {/* Tasks synced to Firestore */}
-      <div className="rounded-3xl bg-white dark:bg-[#131622] border border-zinc-200 dark:border-zinc-800 p-5 space-y-4">
-        <div className="flex items-center justify-between">
-          <div>
-            <h2 className="font-display font-bold text-lg">Daily Focus Tasks</h2>
-            <p className="text-xs text-zinc-500">Synced securely to your private Firestore vault across devices.</p>
-          </div>
-          <span className="font-mono text-xs font-bold text-purple-600 dark:text-purple-400">
-            {doneCount}/{tasks.length} done
-          </span>
-        </div>
-
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            handleAddTask();
-          }}
-          className="flex gap-2"
-        >
-          <input
-            type="text"
-            value={title}
-            onChange={(e) => setTitle(e.target.value)}
-            placeholder="Add a task or habit..."
-            className="flex-1 px-3.5 py-2.5 rounded-xl bg-zinc-100 dark:bg-zinc-900 text-sm focus:outline-none focus:ring-2 focus:ring-purple-500"
-          />
-          <select
-            value={priority}
-            onChange={(e) => setPriority(e.target.value as 'low' | 'medium' | 'high')}
-            className="px-2.5 py-2 rounded-xl bg-zinc-100 dark:bg-zinc-900 text-xs font-semibold"
+    <div className="max-w-5xl mx-auto w-full space-y-5">
+      <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-1">
+        {(
+          [
+            ['tasks', 'AI Personal Organizer'],
+            ['planner', 'AI Daily Planner'],
+            ['study', 'AI Study Schedule'],
+          ] as const
+        ).map(([id, label]) => (
+          <button
+            key={id}
+            type="button"
+            onClick={() => setModeTab(id)}
+            className={`min-h-[40px] px-4 py-2 rounded-xl text-xs font-display font-semibold shrink-0 ${
+              modeTab === id ? 'nexora-gradient text-white' : 'bg-white dark:bg-[#131622] border border-zinc-200 dark:border-zinc-800'
+            }`}
           >
-            <option value="high">High</option>
-            <option value="medium">Med</option>
-            <option value="low">Low</option>
-          </select>
-          <button type="submit" disabled={!title.trim()} className="px-3.5 py-2 rounded-xl nexora-gradient text-white disabled:opacity-50">
-            <Plus className="w-4 h-4" />
+            {label}
           </button>
-        </form>
+        ))}
+      </div>
 
-        {loading ? (
-          <div className="py-8 flex justify-center"><Loader2 className="w-4 h-4 animate-spin text-purple-500" /></div>
-        ) : tasks.length === 0 ? (
-          <p className="text-xs text-zinc-500 text-center py-8">No tasks yet. Add your first focus item above.</p>
-        ) : (
-          <div className="space-y-2 max-h-[44vh] overflow-y-auto">
-            {tasks.map((t) => {
-              const p = parsePayload(t.payloadJson);
+      {modeTab === 'tasks' && (
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <div className="rounded-3xl bg-white dark:bg-[#131622] border border-zinc-200 dark:border-zinc-800 p-5 space-y-4">
+            <div className="flex items-center justify-between">
+              <div>
+                <h2 className="font-display font-bold text-lg">Daily Focus Tasks</h2>
+                <p className="text-xs text-zinc-500">Synced securely to your private Firestore vault across devices.</p>
+              </div>
+              <span className="font-mono text-xs font-bold text-purple-600 dark:text-purple-400">
+                {doneCount}/{tasks.length} done
+              </span>
+            </div>
+
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                handleAddTask();
+              }}
+              className="flex gap-2"
+            >
+              <input
+                type="text"
+                value={title}
+                onChange={(e) => setTitle(e.target.value)}
+                placeholder="Add a task or habit..."
+                className="flex-1 px-3.5 py-2.5 rounded-xl bg-zinc-100 dark:bg-zinc-900 text-sm focus:outline-none focus:ring-2 focus:ring-purple-500"
+              />
+              <select
+                value={priority}
+                onChange={(e) => setPriority(e.target.value as 'low' | 'medium' | 'high')}
+                className="px-2.5 py-2 rounded-xl bg-zinc-100 dark:bg-zinc-900 text-xs font-semibold"
+              >
+                <option value="high">High</option>
+                <option value="medium">Med</option>
+                <option value="low">Low</option>
+              </select>
+              <button type="submit" disabled={!title.trim()} className="px-3.5 py-2 rounded-xl nexora-gradient text-white disabled:opacity-50">
+                <Plus className="w-4 h-4" />
+              </button>
+            </form>
+
+            {loading ? (
+              <div className="py-8 flex justify-center"><Loader2 className="w-4 h-4 animate-spin text-purple-500" /></div>
+            ) : tasks.length === 0 ? (
+              <p className="text-xs text-zinc-500 text-center py-8">No tasks yet. Add your first focus item above.</p>
+            ) : (
+              <div className="space-y-2 max-h-[44vh] overflow-y-auto">
+                {tasks.map((t) => {
+                  const p = parsePayload(t.payloadJson);
+                  return (
+                    <div key={t.id} className="flex items-center justify-between gap-2 p-2.5 rounded-2xl bg-zinc-50 dark:bg-zinc-900">
+                      <button type="button" onClick={() => toggleTask(t)} className="flex items-center gap-2.5 text-left flex-1 min-w-0">
+                        {p.done ? (
+                          <CheckCircle2 className="w-4 h-4 text-purple-600 shrink-0" />
+                        ) : (
+                          <Circle className="w-4 h-4 text-zinc-400 shrink-0" />
+                        )}
+                        <span className={`text-sm truncate ${p.done ? 'line-through text-zinc-400' : ''}`}>{t.title}</span>
+                        <span
+                          className={`text-[10px] font-bold uppercase ml-auto shrink-0 ${
+                            p.priority === 'high' ? 'text-rose-500' : p.priority === 'medium' ? 'text-amber-500' : 'text-zinc-400'
+                          }`}
+                        >
+                          {p.priority}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => deleteDoc(doc(db, 'userVault', myUid, 'items', t.id))}
+                        aria-label="Delete task"
+                        className="p-1.5 text-zinc-400 hover:text-red-500"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          <div className="rounded-3xl bg-white dark:bg-[#131622] border border-zinc-200 dark:border-zinc-800 p-5 flex flex-col space-y-4">
+            <div>
+              <h2 className="font-display font-bold text-lg flex items-center gap-2">
+                <Sparkles className="w-5 h-5 text-purple-500" /> AI Personal Coach
+              </h2>
+              <p className="text-xs text-zinc-500">Reads your open tasks to build a realistic schedule or break down goals.</p>
+            </div>
+
+            <div className="flex flex-wrap gap-1.5">
+              {[
+                'Build a 3-hour focus schedule from my tasks',
+                'Which task should I do first and why?',
+                'Give me a 2-minute motivation boost',
+              ].map((preset) => (
+                <button
+                  key={preset}
+                  type="button"
+                  disabled={streaming}
+                  onClick={() => {
+                    setCoachPrompt(preset);
+                    handleCoach(preset);
+                  }}
+                  className="px-2.5 py-1.5 rounded-xl bg-zinc-100 dark:bg-zinc-900 hover:bg-purple-500/15 text-[11px] font-medium"
+                >
+                  {preset}
+                </button>
+              ))}
+            </div>
+
+            <div className="flex-1 min-h-[200px] max-h-[38vh] overflow-y-auto rounded-2xl bg-zinc-50 dark:bg-[#0E111B] border border-zinc-200 dark:border-zinc-800 p-4 text-sm whitespace-pre-wrap leading-relaxed">
+              {coachReply ? (
+                coachReply
+              ) : streaming ? (
+                <span className="inline-flex items-center gap-2 text-xs text-purple-500">
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" /> Planning your day...
+                </span>
+              ) : (
+                <span className="text-xs text-zinc-500">Ask your assistant to prioritize tasks, plan your week, or draft a routine.</span>
+              )}
+            </div>
+
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                handleCoach();
+              }}
+              className="flex gap-2"
+            >
+              <input
+                type="text"
+                value={coachPrompt}
+                onChange={(e) => setCoachPrompt(e.target.value)}
+                placeholder="Ask your AI Personal Assistant..."
+                className="flex-1 px-3.5 py-2.5 rounded-xl bg-zinc-100 dark:bg-zinc-900 text-sm focus:outline-none focus:ring-2 focus:ring-purple-500"
+              />
+              {streaming ? (
+                <button
+                  type="button"
+                  onClick={() => abortRef.current?.abort()}
+                  className="px-3.5 py-2 rounded-xl bg-red-600 text-white text-xs font-semibold inline-flex items-center gap-1"
+                >
+                  <Square className="w-3 h-3 fill-current" /> Stop
+                </button>
+              ) : (
+                <button type="submit" disabled={!coachPrompt.trim()} className="px-4 py-2 rounded-xl nexora-gradient text-white text-xs font-semibold disabled:opacity-50">
+                  <Send className="w-4 h-4" />
+                </button>
+              )}
+            </form>
+          </div>
+        </div>
+      )}
+
+      {modeTab === 'planner' && (
+        <div className="rounded-3xl bg-white dark:bg-[#131622] border border-zinc-200 dark:border-zinc-800 p-5 sm:p-6 space-y-4">
+          <div>
+            <h2 className="font-display font-bold text-lg">AI Daily Planner</h2>
+            <p className="text-xs text-zinc-500">Generates a realistic time-blocked schedule synced to your private Firestore vault.</p>
+          </div>
+          <div className="flex flex-col sm:flex-row gap-2">
+            <input
+              type="text"
+              value={plannerGoal}
+              onChange={(e) => setPlannerGoal(e.target.value)}
+              placeholder="What is your #1 priority today? (e.g. Finish Android APK testing & gym)"
+              className="flex-1 px-4 py-2.5 rounded-xl bg-zinc-100 dark:bg-zinc-900 text-sm"
+            />
+            <button
+              type="button"
+              onClick={generateDailyPlan}
+              disabled={planBusy || !plannerGoal.trim()}
+              className="min-h-[42px] px-5 rounded-xl nexora-gradient text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 disabled:opacity-50"
+            >
+              {planBusy ? <Loader2 className="w-4 h-4 animate-spin" /> : <Calendar className="w-4 h-4" />}
+              Build &amp; Save Plan
+            </button>
+          </div>
+          {plannerOut && (
+            <div className="rounded-2xl bg-zinc-50 dark:bg-zinc-900 p-4 text-sm whitespace-pre-wrap leading-relaxed">{plannerOut}</div>
+          )}
+          <div className="space-y-2.5">
+            {plans.map((pl) => {
+              let txt = '';
+              try {
+                txt = (JSON.parse(pl.payloadJson) as { text?: string }).text || '';
+              } catch {
+                txt = pl.payloadJson;
+              }
               return (
-                <div key={t.id} className="flex items-center justify-between gap-2 p-2.5 rounded-2xl bg-zinc-50 dark:bg-zinc-900">
-                  <button type="button" onClick={() => toggleTask(t)} className="flex items-center gap-2.5 text-left flex-1 min-w-0">
-                    {p.done ? (
-                      <CheckCircle2 className="w-4 h-4 text-purple-600 shrink-0" />
-                    ) : (
-                      <Circle className="w-4 h-4 text-zinc-400 shrink-0" />
-                    )}
-                    <span className={`text-sm truncate ${p.done ? 'line-through text-zinc-400' : ''}`}>{t.title}</span>
-                    <span
-                      className={`text-[10px] font-bold uppercase ml-auto shrink-0 ${
-                        p.priority === 'high' ? 'text-rose-500' : p.priority === 'medium' ? 'text-amber-500' : 'text-zinc-400'
-                      }`}
+                <div key={pl.id} className="rounded-2xl border border-zinc-200 dark:border-zinc-800 p-4 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <h3 className="font-display font-bold text-sm">{pl.title}</h3>
+                    <button
+                      type="button"
+                      onClick={() => deleteDoc(doc(db, 'userVault', myUid, 'items', pl.id))}
+                      aria-label="Delete plan"
+                      className="p-1 text-zinc-400 hover:text-red-500"
                     >
-                      {p.priority}
-                    </span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => deleteDoc(doc(db, 'userVault', myUid, 'items', t.id))}
-                    aria-label="Delete task"
-                    className="p-1.5 text-zinc-400 hover:text-red-500"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </button>
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  </div>
+                  <p className="text-xs whitespace-pre-wrap text-zinc-700 dark:text-zinc-300 leading-relaxed">{txt}</p>
                 </div>
               );
             })}
           </div>
-        )}
-      </div>
-
-      {/* Streaming AI Personal Coach */}
-      <div className="rounded-3xl bg-white dark:bg-[#131622] border border-zinc-200 dark:border-zinc-800 p-5 flex flex-col space-y-4">
-        <div>
-          <h2 className="font-display font-bold text-lg flex items-center gap-2">
-            <Sparkles className="w-5 h-5 text-purple-500" /> AI Personal Coach
-          </h2>
-          <p className="text-xs text-zinc-500">Reads your open tasks to build a realistic schedule or break down goals.</p>
         </div>
+      )}
 
-        <div className="flex flex-wrap gap-1.5">
-          {[
-            'Build a 3-hour focus schedule from my tasks',
-            'Which task should I do first and why?',
-            'Give me a 2-minute motivation boost',
-          ].map((preset) => (
-            <button
-              key={preset}
-              type="button"
-              disabled={streaming}
-              onClick={() => {
-                setCoachPrompt(preset);
-                handleCoach(preset);
-              }}
-              className="px-2.5 py-1.5 rounded-xl bg-zinc-100 dark:bg-zinc-900 hover:bg-purple-500/15 text-[11px] font-medium"
+      {modeTab === 'study' && (
+        <div className="rounded-3xl bg-white dark:bg-[#131622] border border-zinc-200 dark:border-zinc-800 p-5 sm:p-6 space-y-4">
+          <div>
+            <h2 className="font-display font-bold text-lg">AI Study Schedule</h2>
+            <p className="text-xs text-zinc-500">Build a structured 7-day study roadmap with daily checkpoints synced to your vault.</p>
+          </div>
+          <div className="flex flex-col sm:flex-row gap-2">
+            <input
+              type="text"
+              value={studySubject}
+              onChange={(e) => setStudySubject(e.target.value)}
+              placeholder="Subject or skill (e.g. Kotlin Coroutines, Calculus, IELTS)"
+              className="flex-1 px-4 py-2.5 rounded-xl bg-zinc-100 dark:bg-zinc-900 text-sm"
+            />
+            <select
+              value={studyHours}
+              onChange={(e) => setStudyHours(e.target.value)}
+              className="px-3 py-2.5 rounded-xl bg-zinc-100 dark:bg-zinc-900 text-xs font-semibold"
             >
-              {preset}
-            </button>
-          ))}
-        </div>
-
-        <div className="flex-1 min-h-[200px] max-h-[38vh] overflow-y-auto rounded-2xl bg-zinc-50 dark:bg-[#0E111B] border border-zinc-200 dark:border-zinc-800 p-4 text-sm whitespace-pre-wrap leading-relaxed">
-          {coachReply ? (
-            coachReply
-          ) : streaming ? (
-            <span className="inline-flex items-center gap-2 text-xs text-purple-500">
-              <Loader2 className="w-3.5 h-3.5 animate-spin" /> Planning your day...
-            </span>
-          ) : (
-            <span className="text-xs text-zinc-500">Ask your assistant to prioritize tasks, plan your week, or draft a routine.</span>
-          )}
-        </div>
-
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            handleCoach();
-          }}
-          className="flex gap-2"
-        >
-          <input
-            type="text"
-            value={coachPrompt}
-            onChange={(e) => setCoachPrompt(e.target.value)}
-            placeholder="Ask your AI Personal Assistant..."
-            className="flex-1 px-3.5 py-2.5 rounded-xl bg-zinc-100 dark:bg-zinc-900 text-sm focus:outline-none focus:ring-2 focus:ring-purple-500"
-          />
-          {streaming ? (
+              <option>45 mins/day</option>
+              <option>1 hour/day</option>
+              <option>2 hours/day</option>
+              <option>4 hours/day</option>
+            </select>
             <button
               type="button"
-              onClick={() => abortRef.current?.abort()}
-              className="px-3.5 py-2 rounded-xl bg-red-600 text-white text-xs font-semibold inline-flex items-center gap-1"
+              onClick={generateStudySchedule}
+              disabled={planBusy || !studySubject.trim()}
+              className="min-h-[42px] px-5 rounded-xl nexora-gradient text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 disabled:opacity-50"
             >
-              <Square className="w-3 h-3 fill-current" /> Stop
+              {planBusy ? <Loader2 className="w-4 h-4 animate-spin" /> : <GraduationCap className="w-4 h-4" />}
+              Generate Schedule
             </button>
-          ) : (
-            <button type="submit" disabled={!coachPrompt.trim()} className="px-4 py-2 rounded-xl nexora-gradient text-white text-xs font-semibold disabled:opacity-50">
-              <Send className="w-4 h-4" />
-            </button>
+          </div>
+          {studyOut && (
+            <div className="rounded-2xl bg-zinc-50 dark:bg-zinc-900 p-4 text-sm whitespace-pre-wrap leading-relaxed">{studyOut}</div>
           )}
-        </form>
-      </div>
+          <div className="space-y-2.5">
+            {studySchedules.map((sc) => {
+              let txt = '';
+              try {
+                txt = (JSON.parse(sc.payloadJson) as { text?: string }).text || '';
+              } catch {
+                txt = sc.payloadJson;
+              }
+              return (
+                <div key={sc.id} className="rounded-2xl border border-zinc-200 dark:border-zinc-800 p-4 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <h3 className="font-display font-bold text-sm">{sc.title}</h3>
+                    <button
+                      type="button"
+                      onClick={() => deleteDoc(doc(db, 'userVault', myUid, 'items', sc.id))}
+                      aria-label="Delete study schedule"
+                      className="p-1 text-zinc-400 hover:text-red-500"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  </div>
+                  <p className="text-xs whitespace-pre-wrap text-zinc-700 dark:text-zinc-300 leading-relaxed">{txt}</p>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
     </div>
   );
 }
@@ -1487,6 +1701,61 @@ export function FutureAcademyProScreen() {
     if (!p.completed) showToast(`+${p.xp} XP earned!`, 'success');
   };
 
+  /* ---- Interactive Timed Learning Challenge ---- */
+  const [challengeTopic, setChallengeTopic] = useState('');
+  const [challengeBusy, setChallengeBusy] = useState(false);
+  const [quizItems, setQuizItems] = useState<Array<{ q: string; opts: string[]; ans: number }>>([]);
+  const [quizPicked, setQuizPicked] = useState<Record<number, number>>({});
+  const [secondsLeft, setSecondsLeft] = useState(0);
+  const [quizSubmitted, setQuizSubmitted] = useState(false);
+
+  useEffect(() => {
+    if (secondsLeft <= 0 || quizSubmitted) return;
+    const t = window.setTimeout(() => {
+      if (secondsLeft <= 1) {
+        setSecondsLeft(0);
+        setQuizSubmitted(true);
+      } else {
+        setSecondsLeft((s) => s - 1);
+      }
+    }, 1000);
+    return () => window.clearTimeout(t);
+  }, [secondsLeft, quizSubmitted]);
+
+  const startTimedChallenge = async () => {
+    const t = (challengeTopic.trim() || topic.trim() || 'Science & Tech').slice(0, 80);
+    if (challengeBusy) return;
+    setChallengeBusy(true);
+    setQuizItems([]);
+    setQuizPicked({});
+    setQuizSubmitted(false);
+    try {
+      const res = await streamNexoraAI({
+        mode: 'chat',
+        prompt: `Create a 4-question multiple-choice learning challenge on "${t}" (${level} level).
+Reply ONLY with valid JSON array: [{"q":"question","opts":["a","b","c","d"],"ans":0}]`,
+        onToken: () => {},
+      });
+      const match = res.text.match(/\[[\s\S]*\]/);
+      if (match) {
+        const parsed = JSON.parse(match[0]) as Array<{ q: string; opts: string[]; ans: number }>;
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          setQuizItems(parsed.slice(0, 4));
+          setSecondsLeft(45);
+          showToast('45-second Learning Challenge started!', 'info');
+        }
+      } else {
+        showToast('Could not parse quiz questions—please retry.', 'error');
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to start challenge.', 'error');
+    } finally {
+      setChallengeBusy(false);
+    }
+  };
+
+  const challengeScore = quizItems.filter((q, idx) => quizPicked[idx] === q.ans).length;
+
   return (
     <div className="max-w-4xl mx-auto w-full space-y-5">
       <div className="rounded-3xl bg-gradient-to-br from-purple-700 via-indigo-600 to-pink-600 text-white p-5 flex flex-wrap items-center justify-between gap-4">
@@ -1496,7 +1765,7 @@ export function FutureAcademyProScreen() {
           </div>
           <div>
             <h2 className="font-display font-extrabold text-xl">NEXORA Future Academy</h2>
-            <p className="text-xs text-white/80">Streaming AI micro-courses with Firestore-synced XP &amp; progress.</p>
+            <p className="text-xs text-white/80">Streaming AI micro-courses, interactive learning challenges &amp; Firestore XP.</p>
           </div>
         </div>
         <div className="flex items-center gap-3 bg-white/15 rounded-2xl px-4 py-2 text-xs">
@@ -1504,6 +1773,84 @@ export function FutureAcademyProScreen() {
           <span className="font-display font-bold">Level {academyLevel}</span>
           <span className="font-mono text-white/80">{totalXp} XP</span>
         </div>
+      </div>
+
+      {/* Interactive Learning Challenge */}
+      <div className="rounded-3xl bg-white dark:bg-[#131622] border border-zinc-200 dark:border-zinc-800 p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="font-display font-bold text-base">Interactive Learning Challenge (45s Sprint)</h3>
+            <p className="text-xs text-zinc-500">Test your speed and accuracy with Gemini-generated timed quizzes.</p>
+          </div>
+          {quizItems.length > 0 && (
+            <span className={`font-mono text-xs font-bold ${secondsLeft <= 10 && !quizSubmitted ? 'text-red-500' : 'text-purple-600 dark:text-purple-400'}`}>
+              {quizSubmitted ? `Score: ${challengeScore}/${quizItems.length}` : `${secondsLeft}s left`}
+            </span>
+          )}
+        </div>
+        <div className="flex flex-col sm:flex-row gap-2">
+          <input
+            type="text"
+            value={challengeTopic}
+            onChange={(e) => setChallengeTopic(e.target.value)}
+            placeholder="Challenge topic (e.g. World Geography, React Hooks, Physics)..."
+            className="flex-1 px-4 py-2.5 rounded-xl bg-zinc-100 dark:bg-zinc-900 text-xs"
+          />
+          <button
+            type="button"
+            onClick={startTimedChallenge}
+            disabled={challengeBusy}
+            className="min-h-[40px] px-4 rounded-xl nexora-gradient text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 disabled:opacity-50"
+          >
+            {challengeBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
+            Start 45s Quiz Challenge
+          </button>
+        </div>
+
+        {quizItems.length > 0 && (
+          <div className="space-y-3 pt-1">
+            {quizItems.map((item, qi) => (
+              <div key={qi} className="rounded-2xl bg-zinc-50 dark:bg-zinc-900 p-3.5 space-y-2">
+                <p className="text-xs font-semibold">
+                  {qi + 1}. {item.q}
+                </p>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                  {(item.opts || []).map((opt, oi) => {
+                    const picked = quizPicked[qi] === oi;
+                    const right = item.ans === oi;
+                    let cls = 'border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#131622]';
+                    if (quizSubmitted) {
+                      if (right) cls = 'border-emerald-500 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300';
+                      else if (picked) cls = 'border-red-500 bg-red-500/15 text-red-600';
+                    } else if (picked) {
+                      cls = 'border-purple-600 bg-purple-600/10 text-purple-700 dark:text-purple-300';
+                    }
+                    return (
+                      <button
+                        key={oi}
+                        type="button"
+                        disabled={quizSubmitted}
+                        onClick={() => setQuizPicked((p) => ({ ...p, [qi]: oi }))}
+                        className={`px-3 py-2 rounded-xl border text-left text-xs font-medium transition-colors ${cls}`}
+                      >
+                        {opt}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            ))}
+            {!quizSubmitted && (
+              <button
+                type="button"
+                onClick={() => setQuizSubmitted(true)}
+                className="px-4 py-2 rounded-xl nexora-gradient text-white text-xs font-semibold"
+              >
+                Submit Challenge Answers
+              </button>
+            )}
+          </div>
+        )}
       </div>
 
       <div className="rounded-3xl bg-white dark:bg-[#131622] border border-zinc-200 dark:border-zinc-800 p-5 space-y-3">

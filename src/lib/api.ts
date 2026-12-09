@@ -877,3 +877,24 @@ export async function verifySportsPrediction(payload: {
   });
   return parseApiJson(res, '/api/sports/verify-prediction');
 }
+
+export async function transcribeAudioWithGemini(payload: {
+  mimeType: string;
+  data: string;
+  language?: string;
+  prompt?: string;
+}): Promise<{
+  ok: boolean;
+  text: string;
+  model: string;
+  latencyMs: number;
+}> {
+  const headers = await getAuthHeader();
+  const res = await safeFetch('/api/ai/transcribe', {
+    method: 'POST',
+    headers: { ...headers, 'Content-Type': 'application/json', Accept: 'application/json' },
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(45000),
+  });
+  return parseApiJson(res, '/api/ai/transcribe');
+}
