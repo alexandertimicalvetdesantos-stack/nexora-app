@@ -93,6 +93,8 @@ export interface UserPrivate {
   notificationSound?: boolean;
   notificationTone?: 'chime' | 'pulse' | 'soft' | 'arcade';
   hiddenPostIds?: string[];
+  fcmTokens?: string[];
+  webPushEnabled?: boolean;
   createdAt?: unknown;
   updatedAt?: unknown;
 }
@@ -245,7 +247,15 @@ export interface ConversationDoc {
   lastMessageText?: string;
   lastMessageSenderUid?: string;
   theme?: string;
+  wallpaper?: string;
   disappearingSeconds?: number;
+  pinnedMessageId?: string;
+  pinnedMessageText?: string;
+  pinnedByUid?: string;
+  mutedByUids?: string[];
+  archivedByUids?: string[];
+  unreadByUid?: Record<string, number>;
+  lastReadMsByUid?: Record<string, number>;
   createdAt?: unknown;
   updatedAt?: unknown;
 }
@@ -257,12 +267,21 @@ export interface MessageDoc {
   kind: 'text' | 'image' | 'video' | 'voice' | 'file' | 'post_share';
   mediaUrl?: string;
   fileName?: string;
+  durationSeconds?: number;
   replyToId?: string;
   replyToText?: string;
+  isForwarded?: boolean;
+  forwardedFromName?: string;
   status: 'sent' | 'delivered' | 'read';
+  deliveredToUids?: string[];
+  readByUids?: string[];
+  deliveredAtMs?: number;
+  readAtMs?: number;
   isEdited: boolean;
   isDeleted: boolean;
+  deletedForUids?: string[];
   reaction?: string;
+  reactions?: Record<string, string>;
   createdAt?: unknown;
   updatedAt?: unknown;
   _localState?: 'sending' | 'failed';
@@ -276,6 +295,7 @@ export interface CallLogDoc {
   mode: 'audio' | 'video';
   status: 'ringing' | 'connected' | 'ended' | 'missed' | 'declined';
   durationSeconds: number;
+  hiddenForUids?: string[];
   createdAt?: unknown;
   updatedAt?: unknown;
 }

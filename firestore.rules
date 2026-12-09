@@ -114,7 +114,7 @@ service cloud.firestore {
 
     function isValidUserPrivate(data, uid) {
       return data.keys().hasAll(['uid', 'email', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly(['uid', 'email', 'language', 'quietMode', 'focusMode', 'reducedMotion', 'highContrast', 'screenReaderHints', 'fontSize', 'friendRequestPermission', 'messagePrivacy', 'notificationSound', 'notificationTone', 'hiddenPostIds', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'email', 'language', 'quietMode', 'focusMode', 'reducedMotion', 'highContrast', 'screenReaderHints', 'fontSize', 'friendRequestPermission', 'messagePrivacy', 'notificationSound', 'notificationTone', 'hiddenPostIds', 'fcmTokens', 'webPushEnabled', 'createdAt', 'updatedAt']) &&
         data.uid == uid && data.email is string && data.email.size() <= 254 &&
         isValidOptionalString(data, 'language', 16) &&
         (!('quietMode' in data) || data.quietMode is bool) &&
@@ -127,7 +127,9 @@ service cloud.firestore {
         (!('messagePrivacy' in data) || data.messagePrivacy in ['everyone', 'friends']) &&
         (!('notificationSound' in data) || data.notificationSound is bool) &&
         (!('notificationTone' in data) || data.notificationTone in ['chime', 'pulse', 'soft', 'arcade']) &&
-        (!('hiddenPostIds' in data) || isValidStringList(data.hiddenPostIds, 200));
+        (!('hiddenPostIds' in data) || isValidStringList(data.hiddenPostIds, 200)) &&
+        (!('fcmTokens' in data) || isValidStringList(data.fcmTokens, 20)) &&
+        (!('webPushEnabled' in data) || data.webPushEnabled is bool);
     }
 
     function isValidFriendRequest(data) {
@@ -230,41 +232,68 @@ service cloud.firestore {
 
     function isValidConversation(data) {
       return data.keys().hasAll(['isGroup', 'members', 'createdBy', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly(['isGroup', 'title', 'members', 'createdBy', 'lastMessageText', 'lastMessageSenderUid', 'theme', 'disappearingSeconds', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'isGroup', 'title', 'members', 'createdBy', 'lastMessageText', 'lastMessageSenderUid',
+          'theme', 'wallpaper', 'disappearingSeconds', 'pinnedMessageId', 'pinnedMessageText', 'pinnedByUid',
+          'mutedByUids', 'archivedByUids', 'unreadByUid', 'lastReadMsByUid', 'createdAt', 'updatedAt'
+        ]) &&
         data.isGroup is bool && isValidOptionalString(data, 'title', 80) &&
         data.members is list && data.members.size() >= 2 && data.members.size() <= 25 && data.members[0] is string &&
         data.createdBy is string && isValidId(data.createdBy) &&
         isValidOptionalString(data, 'lastMessageText', 300) &&
         isValidOptionalString(data, 'lastMessageSenderUid', 128) &&
         isValidOptionalString(data, 'theme', 30) &&
-        (!('disappearingSeconds' in data) || (data.disappearingSeconds is int && data.disappearingSeconds >= 0));
+        isValidOptionalString(data, 'wallpaper', 500) &&
+        (!('disappearingSeconds' in data) || (data.disappearingSeconds is int && data.disappearingSeconds >= 0)) &&
+        isValidOptionalString(data, 'pinnedMessageId', 128) &&
+        isValidOptionalString(data, 'pinnedMessageText', 240) &&
+        isValidOptionalString(data, 'pinnedByUid', 128) &&
+        (!('mutedByUids' in data) || isValidStringList(data.mutedByUids, 25)) &&
+        (!('archivedByUids' in data) || isValidStringList(data.archivedByUids, 25)) &&
+        (!('unreadByUid' in data) || (data.unreadByUid is map && data.unreadByUid.size() <= 25)) &&
+        (!('lastReadMsByUid' in data) || (data.lastReadMsByUid is map && data.lastReadMsByUid.size() <= 25));
     }
 
     function isValidMessage(data) {
       return data.keys().hasAll(['senderUid', 'kind', 'text', 'status', 'isEdited', 'isDeleted', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly(['senderUid', 'kind', 'text', 'mediaUrl', 'fileName', 'replyToId', 'replyToText', 'status', 'isEdited', 'isDeleted', 'reaction', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'senderUid', 'kind', 'text', 'mediaUrl', 'fileName', 'durationSeconds',
+          'replyToId', 'replyToText', 'isForwarded', 'forwardedFromName',
+          'status', 'deliveredToUids', 'readByUids', 'deliveredAtMs', 'readAtMs',
+          'isEdited', 'isDeleted', 'deletedForUids', 'reaction', 'reactions', 'createdAt', 'updatedAt'
+        ]) &&
         data.senderUid is string && isValidId(data.senderUid) &&
         data.kind in ['text', 'image', 'video', 'voice', 'file', 'post_share'] &&
         data.text is string && data.text.size() <= 2000 &&
         isValidOptionalString(data, 'mediaUrl', 500) &&
         isValidOptionalString(data, 'fileName', 160) &&
+        (!('durationSeconds' in data) || (data.durationSeconds is int && data.durationSeconds >= 0 && data.durationSeconds <= 3600)) &&
         isValidOptionalString(data, 'replyToId', 128) &&
         isValidOptionalString(data, 'replyToText', 200) &&
+        (!('isForwarded' in data) || data.isForwarded is bool) &&
+        isValidOptionalString(data, 'forwardedFromName', 80) &&
         data.status in ['sent', 'delivered', 'read'] &&
+        (!('deliveredToUids' in data) || isValidStringList(data.deliveredToUids, 25)) &&
+        (!('readByUids' in data) || isValidStringList(data.readByUids, 25)) &&
+        (!('deliveredAtMs' in data) || (data.deliveredAtMs is int && data.deliveredAtMs >= 0)) &&
+        (!('readAtMs' in data) || (data.readAtMs is int && data.readAtMs >= 0)) &&
         data.isEdited is bool && data.isDeleted is bool &&
-        isValidOptionalString(data, 'reaction', 16);
+        (!('deletedForUids' in data) || isValidStringList(data.deletedForUids, 25)) &&
+        isValidOptionalString(data, 'reaction', 16) &&
+        (!('reactions' in data) || (data.reactions is map && data.reactions.size() <= 25));
     }
 
     function isValidCall(data) {
       return data.keys().hasAll(['callerUid', 'calleeUid', 'participants', 'mode', 'status', 'durationSeconds', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly(['callerUid', 'calleeUid', 'participants', 'mode', 'status', 'durationSeconds', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['callerUid', 'calleeUid', 'participants', 'mode', 'status', 'durationSeconds', 'hiddenForUids', 'createdAt', 'updatedAt']) &&
         data.callerUid is string && isValidId(data.callerUid) &&
         data.calleeUid is string && isValidId(data.calleeUid) &&
         data.callerUid != data.calleeUid &&
         data.participants is list && data.participants.size() == 2 &&
         data.mode in ['audio', 'video'] &&
         data.status in ['ringing', 'connected', 'ended', 'missed', 'declined'] &&
-        data.durationSeconds is int && data.durationSeconds >= 0;
+        data.durationSeconds is int && data.durationSeconds >= 0 &&
+        (!('hiddenForUids' in data) || isValidStringList(data.hiddenForUids, 2));
     }
 
     function isValidNotification(data) {
@@ -714,8 +743,9 @@ service cloud.firestore {
         incoming().createdBy == existing().createdBy && incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time && (
           isAdmin() ||
-          incoming().diff(existing()).affectedKeys().hasOnly(['lastMessageText', 'lastMessageSenderUid', 'updatedAt']) ||
-          incoming().diff(existing()).affectedKeys().hasOnly(['title', 'theme', 'disappearingSeconds', 'updatedAt'])
+          incoming().diff(existing()).affectedKeys().hasOnly(['lastMessageText', 'lastMessageSenderUid', 'unreadByUid', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['title', 'theme', 'wallpaper', 'disappearingSeconds', 'pinnedMessageId', 'pinnedMessageText', 'pinnedByUid', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['mutedByUids', 'archivedByUids', 'unreadByUid', 'lastReadMsByUid', 'updatedAt'])
         );
       allow delete: if isSignedIn() && isValidId(conversationId) && (existing().createdBy == request.auth.uid || isAdmin());
 
@@ -733,9 +763,12 @@ service cloud.firestore {
           incoming().senderUid == existing().senderUid && incoming().createdAt == existing().createdAt &&
           incoming().updatedAt == request.time && (
             isAdmin() ||
-            (existing().senderUid == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['text', 'isEdited', 'isDeleted', 'updatedAt'])) ||
-            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']) ||
-            incoming().diff(existing()).affectedKeys().hasOnly(['reaction', 'updatedAt'])
+            (existing().senderUid == request.auth.uid &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['text', 'mediaUrl', 'fileName', 'isEdited', 'isDeleted', 'updatedAt'])) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'deliveredToUids', 'readByUids', 'deliveredAtMs', 'readAtMs', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['reaction', 'reactions', 'updatedAt']) ||
+            (incoming().diff(existing()).affectedKeys().hasOnly(['deletedForUids', 'updatedAt']) &&
+              request.auth.uid in incoming().deletedForUids)
           );
         allow delete: if isSignedIn() && isValidId(conversationId) && isValidId(messageId) && (existing().senderUid == request.auth.uid || isAdmin());
       }
@@ -751,8 +784,11 @@ service cloud.firestore {
       allow update: if isSignedIn() && isValidId(callId) && isValidCall(incoming()) &&
         request.auth.uid in existing().participants &&
         incoming().callerUid == existing().callerUid && incoming().calleeUid == existing().calleeUid &&
-        incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time &&
-        incoming().diff(existing()).affectedKeys().hasOnly(['status', 'mode', 'durationSeconds', 'updatedAt']);
+        incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'mode', 'durationSeconds', 'updatedAt']) ||
+          (incoming().diff(existing()).affectedKeys().hasOnly(['hiddenForUids', 'updatedAt']) &&
+            request.auth.uid in incoming().hiddenForUids)
+        );
       allow delete: if isAdmin();
     }
 

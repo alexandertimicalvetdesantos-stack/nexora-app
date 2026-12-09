@@ -254,6 +254,82 @@ async function startServer() {
     });
   });
 
+  // Server-side message notification dispatch (WebSocket real-time alert + optional FCM push)
+  app.post('/api/messages/notify', requireAuth, async (req: AuthedRequest, res: Response) => {
+    const senderUid = req.user!.uid;
+    const conversationId = String(req.body?.conversationId || '').trim().slice(0, 160);
+    const senderName = String(req.body?.senderName || 'NEXORA Member').trim().slice(0, 80);
+    const previewText = String(req.body?.previewText || 'Sent you a message').trim().slice(0, 200);
+    const rawRecipients = Array.isArray(req.body?.recipientUids) ? req.body.recipientUids : [];
+    const recipientUids = rawRecipients
+      .filter((x: unknown): x is string => typeof x === 'string' && x.length > 0 && x !== senderUid)
+      .slice(0, 25);
+
+    if (!conversationId || recipientUids.length === 0) {
+      res.status(400).json({ ok: false, error: 'conversationId and recipientUids are required.' });
+      return;
+    }
+
+    const realtimeDeliveredUids: string[] = [];
+    for (const targetUid of recipientUids) {
+      const sent = sendToUser(targetUid, {
+        type: 'message:notify',
+        conversationId,
+        fromUid: senderUid,
+        senderName,
+        previewText,
+        ts: Date.now(),
+      });
+      if (sent) realtimeDeliveredUids.push(targetUid);
+    }
+
+    // Optional FCM Legacy Server Key dispatch if configured on server (never faked)
+    const fcmServerKey = process.env.FCM_SERVER_KEY;
+    const rawTokens = Array.isArray(req.body?.fcmTokens)
+      ? req.body.fcmTokens.filter((t: unknown): t is string => typeof t === 'string' && t.length > 20).slice(0, 40)
+      : [];
+    let fcmSentCount = 0;
+
+    if (fcmServerKey && rawTokens.length > 0) {
+      try {
+        const fcmRes = await fetch('https://fcm.googleapis.com/fcm/send', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `key=${fcmServerKey}`,
+          },
+          body: JSON.stringify({
+            registration_ids: rawTokens,
+            notification: {
+              title: senderName,
+              body: previewText,
+            },
+            data: {
+              conversationId,
+              senderUid,
+              title: senderName,
+              body: previewText,
+            },
+          }),
+          signal: AbortSignal.timeout(6000),
+        });
+        if (fcmRes.ok) {
+          const fcmJson = (await fcmRes.json()) as { success?: number };
+          fcmSentCount = Number(fcmJson.success || 0);
+        }
+      } catch {
+        // Non-fatal external push error
+      }
+    }
+
+    res.json({
+      ok: true,
+      realtimeDeliveredUids,
+      fcmConfigured: Boolean(fcmServerKey),
+      fcmSentCount,
+    });
+  });
+
   // Authenticated media upload endpoint
   app.post('/api/uploads', requireAuth, (req: AuthedRequest, res: Response) => {
     upload.array('files', 10)(req, res, (err) => {
@@ -1254,6 +1330,20 @@ async function startServer() {
                 conversationId: String(msg.conversationId || ''),
                 fromUid: authedUid,
                 isTyping: Boolean(msg.isTyping),
+              });
+            }
+          }
+          return;
+        }
+
+        if (type === 'message:receipt' || type === 'message:notify') {
+          const targetUids = Array.isArray(msg.targetUids) ? msg.targetUids : [];
+          for (const target of targetUids) {
+            if (typeof target === 'string' && target !== authedUid) {
+              sendToUser(target, {
+                ...msg,
+                fromUid: authedUid,
+                ts: Date.now(),
               });
             }
           }

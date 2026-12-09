@@ -170,6 +170,27 @@ export async function uploadMediaFiles(files: File[]): Promise<
   return data.files || [];
 }
 
+export async function notifyMessageRecipients(payload: {
+  conversationId: string;
+  recipientUids: string[];
+  senderName: string;
+  previewText: string;
+}): Promise<{
+  ok: boolean;
+  realtimeDeliveredUids: string[];
+  fcmConfigured: boolean;
+  fcmSentCount: number;
+}> {
+  const headers = await getAuthHeader();
+  const res = await safeFetch('/api/messages/notify', {
+    method: 'POST',
+    headers: { ...headers, 'Content-Type': 'application/json', Accept: 'application/json' },
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(6000),
+  });
+  return parseApiJson(res, '/api/messages/notify');
+}
+
 export async function searchMusicCatalogue(
   queryText: string,
   region = 'all'

@@ -107,6 +107,7 @@ function NexoraShell() {
     profilesMap,
     friendRequests,
     unreadNotifications,
+    unreadMessagesCount,
     onlineUids,
     lastSeenMap,
     getFriendUids,
@@ -268,7 +269,7 @@ function NexoraShell() {
   const primaryTabs: Array<{ id: MainTab; label: string; icon: typeof Home; badge?: number }> = [
     { id: 'home', label: 'Home', icon: Home },
     { id: 'reels', label: 'Reels', icon: Film },
-    { id: 'message', label: 'Message', icon: MessageCircle },
+    { id: 'message', label: 'Message', icon: MessageCircle, badge: unreadMessagesCount },
     { id: 'friends', label: 'Friends', icon: Users, badge: pendingReqCount },
     { id: 'profile', label: 'Profile', icon: UserIcon },
   ];

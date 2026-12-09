@@ -14,6 +14,8 @@ import {
   persistentMultipleTabManager,
   type Firestore,
 } from 'firebase/firestore';
+import { getDownloadURL, getStorage, ref as storageRef, uploadBytes } from 'firebase/storage';
+import { getMessaging, getToken, isSupported as isMessagingSupported, onMessage } from 'firebase/messaging';
 import firebaseConfig from '../../firebase-applet-config.json';
 
 type ExtendedFirebaseConfig = typeof firebaseConfig & {
@@ -23,6 +25,7 @@ type ExtendedFirebaseConfig = typeof firebaseConfig & {
 const cfg = firebaseConfig as ExtendedFirebaseConfig;
 export const FIREBASE_PROJECT_ID = cfg.projectId;
 const app = initializeApp(cfg);
+export const storage = getStorage(app);
 
 // Initialize Firestore with persistent IndexedDB local cache + auto-detect long polling
 // (prevents "client is offline" errors when WebChannel is blocked by iframes/proxies/mobile networks)
@@ -340,5 +343,110 @@ export function isSafeUrl(url?: string): boolean {
     return parsed.protocol === 'https:' || parsed.protocol === 'http:';
   } catch {
     return false;
+  }
+}
+
+export async function uploadChatMediaFile(
+  rawFile: File,
+  conversationId: string,
+  fallbackUploader: (files: File[]) => Promise<Array<{ url: string; mimeType: string; size: number; originalName: string }>>
+): Promise<{
+  url: string;
+  mimeType: string;
+  size: number;
+  originalName: string;
+  storageBackend: 'firebase_storage' | 'server_uploads';
+}> {
+  const file = rawFile.type.startsWith('image/') ? await compressImageFile(rawFile, 1600, 0.84) : rawFile;
+  const uid = auth.currentUser?.uid;
+  if (uid && storage) {
+    const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 80) || 'media';
+    const path = `chat_media/${conversationId}/${uid}/${Date.now()}_${safeName}`;
+    try {
+      const ref = storageRef(storage, path);
+      const snap = await Promise.race([
+        uploadBytes(ref, file, { contentType: file.type || 'application/octet-stream' }),
+        new Promise<never>((_, reject) =>
+          window.setTimeout(() => reject(new Error('Firebase Storage upload timed out')), 7000)
+        ),
+      ]);
+      const url = await getDownloadURL(snap.ref);
+      return {
+        url,
+        mimeType: file.type || 'application/octet-stream',
+        size: file.size,
+        originalName: rawFile.name.slice(0, 160),
+        storageBackend: 'firebase_storage',
+      };
+    } catch {
+      // Fallback to authenticated NEXORA server storage when Storage bucket/rules are not yet deployed
+    }
+  }
+  const uploaded = await fallbackUploader([file]);
+  const first = uploaded[0];
+  if (!first) {
+    throw new Error('Media upload failed.');
+  }
+  return {
+    ...first,
+    storageBackend: 'server_uploads',
+  };
+}
+
+export async function registerWebPushNotifications(): Promise<{
+  enabled: boolean;
+  token?: string;
+  reason?: string;
+}> {
+  if (typeof window === 'undefined' || !('Notification' in window)) {
+    return { enabled: false, reason: 'Browser does not support notifications.' };
+  }
+  const supported = await isMessagingSupported().catch(() => false);
+  if (!supported) {
+    return { enabled: false, reason: 'Firebase Cloud Messaging is unsupported in this browser.' };
+  }
+  const vapidKey = import.meta.env.VITE_FIREBASE_VAPID_KEY as string | undefined;
+  if (!vapidKey) {
+    return { enabled: false, reason: 'Web Push VAPID key is not configured yet.' };
+  }
+  const permission =
+    Notification.permission === 'granted'
+      ? 'granted'
+      : await Notification.requestPermission().catch(() => 'denied' as NotificationPermission);
+  if (permission !== 'granted') {
+    return { enabled: false, reason: 'Notification permission was denied.' };
+  }
+  try {
+    const reg = await navigator.serviceWorker.register('/firebase-messaging-sw.js');
+    const messaging = getMessaging(app);
+    const token = await getToken(messaging, { vapidKey, serviceWorkerRegistration: reg });
+    if (!token) {
+      return { enabled: false, reason: 'Could not retrieve FCM device token.' };
+    }
+    return { enabled: true, token };
+  } catch (err) {
+    return {
+      enabled: false,
+      reason: err instanceof Error ? err.message : 'Unable to register FCM token.',
+    };
+  }
+}
+
+export async function subscribeForegroundFcmMessages(
+  onPayload: (payload: { title?: string; body?: string; conversationId?: string }) => void
+): Promise<() => void> {
+  const supported = await isMessagingSupported().catch(() => false);
+  if (!supported) return () => {};
+  try {
+    const messaging = getMessaging(app);
+    return onMessage(messaging, (payload) => {
+      onPayload({
+        title: payload.notification?.title || payload.data?.title,
+        body: payload.notification?.body || payload.data?.body,
+        conversationId: payload.data?.conversationId,
+      });
+    });
+  } catch {
+    return () => {};
   }
 }

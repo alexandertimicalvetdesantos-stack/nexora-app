@@ -30,6 +30,7 @@ import {
   serverTimestamp,
   writeBatch,
   increment,
+  arrayUnion,
 } from 'firebase/firestore';
 import {
   auth,
@@ -40,6 +41,8 @@ import {
   formatFirestoreError,
   handleFirestoreError,
   subscribeFirestoreErrors,
+  registerWebPushNotifications,
+  subscribeForegroundFcmMessages,
   OperationType,
 } from '../lib/firebase';
 import { playNexoraSound } from '../lib/soundEffects';
@@ -53,6 +56,7 @@ import {
   type NotificationDoc,
   type BookmarkDoc,
   type NoteDoc,
+  type ConversationDoc,
   type MusicTrack,
   type FriendshipStatus,
 } from '../types';
@@ -94,6 +98,10 @@ interface NexoraContextValue {
   blocks: BlockDoc[];
   notifications: NotificationDoc[];
   unreadNotifications: number;
+  conversations: ConversationDoc[];
+  unreadMessagesCount: number;
+  setActiveOpenConversationId: (convId: string | null) => void;
+  enableWebPush: () => Promise<{ enabled: boolean; reason?: string }>;
   bookmarks: BookmarkDoc[];
   notes: NoteDoc[];
   onlineUids: Set<string>;
@@ -202,8 +210,12 @@ export function NexoraProvider({ children }: { children: React.ReactNode }) {
   const [receivedRequests, setReceivedRequests] = useState<FriendRequestDoc[]>([]);
   const [blocks, setBlocks] = useState<BlockDoc[]>([]);
   const [notifications, setNotifications] = useState<NotificationDoc[]>([]);
+  const [conversations, setConversations] = useState<ConversationDoc[]>([]);
   const [bookmarks, setBookmarks] = useState<BookmarkDoc[]>([]);
   const [notes, setNotes] = useState<NoteDoc[]>([]);
+  const activeOpenConvIdRef = useRef<string | null>(null);
+  const ackedDeliveryKeysRef = useRef<Set<string>>(new Set());
+  const mutedConvIdsRef = useRef<Set<string>>(new Set());
 
   const [onlineUids, setOnlineUids] = useState<Set<string>>(new Set());
   const [lastSeenMap, setLastSeenMap] = useState<Record<string, number>>({});
@@ -744,6 +756,7 @@ export function NexoraProvider({ children }: { children: React.ReactNode }) {
         setReceivedRequests([]);
         setBlocks([]);
         setNotifications([]);
+        setConversations([]);
         setBookmarks([]);
         setNotes([]);
       }
@@ -909,10 +922,101 @@ export function NexoraProvider({ children }: { children: React.ReactNode }) {
       )
     );
 
+    unsubs.push(
+      onSnapshot(
+        query(collection(db, 'conversations'), where('members', 'array-contains', uid), limit(80)),
+        (snap) => {
+          const list = snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<ConversationDoc, 'id'>) }));
+          list.sort((a, b) => {
+            const am = (a.updatedAt as { toMillis?: () => number } | undefined)?.toMillis?.() || 0;
+            const bm = (b.updatedAt as { toMillis?: () => number } | undefined)?.toMillis?.() || 0;
+            return bm - am;
+          });
+          setConversations(list);
+
+          const nextMuted = new Set<string>();
+          for (const conv of list) {
+            if (Array.isArray(conv.mutedByUids) && conv.mutedByUids.includes(uid)) {
+              nextMuted.add(conv.id);
+            }
+          }
+          mutedConvIdsRef.current = nextMuted;
+
+          // Real background Delivered Receipt acknowledgment when user is online & receives messages in unopened threads
+          for (const conv of list) {
+            if (conv.id === activeOpenConvIdRef.current) continue;
+            const updatedMs = (conv.updatedAt as { toMillis?: () => number } | undefined)?.toMillis?.() || 0;
+            const hasIncomingUnread =
+              Boolean(conv.lastMessageSenderUid && conv.lastMessageSenderUid !== uid) &&
+              ((conv.unreadByUid?.[uid] || 0) > 0 || updatedMs > (conv.lastReadMsByUid?.[uid] || 0));
+            const ackKey = `${conv.id}__${updatedMs}`;
+            if (!hasIncomingUnread || !updatedMs || ackedDeliveryKeysRef.current.has(ackKey)) continue;
+            ackedDeliveryKeysRef.current.add(ackKey);
+            getDocs(
+              query(collection(db, 'conversations', conv.id, 'messages'), where('status', '==', 'sent'), limit(15))
+            )
+              .then((mSnap) => {
+                mSnap.docs.forEach((mDoc) => {
+                  const data = mDoc.data() as { senderUid?: string; deliveredToUids?: string[] };
+                  if (data.senderUid && data.senderUid !== uid) {
+                    updateDoc(mDoc.ref, {
+                      status: 'delivered',
+                      deliveredToUids: arrayUnion(uid),
+                      deliveredAtMs: Date.now(),
+                      updatedAt: serverTimestamp(),
+                    }).catch(() => {});
+                  }
+                });
+              })
+              .catch(() => {});
+          }
+        },
+        (err) => handleFirestoreError(err, OperationType.LIST, 'conversations')
+      )
+    );
+
     return () => {
       for (const u of unsubs) u();
     };
   }, [authReady, uid, firestoreEpoch, writeCachedProfile]);
+
+  // Foreground FCM push listener
+  useEffect(() => {
+    if (!authReady || !uid) return;
+    let dispose: (() => void) | undefined;
+    subscribeForegroundFcmMessages((payload) => {
+      if (payload.conversationId && payload.conversationId === activeOpenConvIdRef.current) return;
+      if (payload.conversationId && mutedConvIdsRef.current.has(payload.conversationId)) return;
+      if (notifSoundPrefsRef.current.enabled && !notifSoundPrefsRef.current.quiet) {
+        playNexoraSound(notifSoundPrefsRef.current.tone);
+      }
+      if (payload.title || payload.body) {
+        showToast(`${payload.title || 'New Message'}: ${payload.body || ''}`, 'info');
+      }
+    }).then((unsub) => {
+      dispose = unsub;
+    });
+    return () => {
+      dispose?.();
+    };
+  }, [authReady, uid, showToast]);
+
+  const setActiveOpenConversationId = useCallback((convId: string | null) => {
+    activeOpenConvIdRef.current = convId;
+  }, []);
+
+  const enableWebPush = useCallback(async (): Promise<{ enabled: boolean; reason?: string }> => {
+    if (!uid) return { enabled: false, reason: 'Sign in required.' };
+    const res = await registerWebPushNotifications();
+    if (res.enabled && res.token) {
+      await updateDoc(doc(db, 'users', uid), {
+        fcmTokens: arrayUnion(res.token),
+        webPushEnabled: true,
+        updatedAt: serverTimestamp(),
+      }).catch(() => {});
+    }
+    return { enabled: res.enabled, reason: res.reason };
+  }, [uid]);
 
   const profilesMap = useMemo(() => {
     const map: Record<string, Profile> = {};
@@ -937,6 +1041,27 @@ export function NexoraProvider({ children }: { children: React.ReactNode }) {
     () => notifications.filter((n) => !n.isRead).length,
     [notifications]
   );
+
+  const unreadMessagesCount = useMemo(() => {
+    if (!uid) return 0;
+    let total = 0;
+    for (const conv of conversations) {
+      const archived = Array.isArray(conv.archivedByUids) && conv.archivedByUids.includes(uid);
+      const muted = Array.isArray(conv.mutedByUids) && conv.mutedByUids.includes(uid);
+      if (archived || muted) continue;
+      const count = conv.unreadByUid?.[uid];
+      if (typeof count === 'number' && count > 0) {
+        total += count;
+      } else if (conv.lastMessageSenderUid && conv.lastMessageSenderUid !== uid) {
+        const updatedMs = (conv.updatedAt as { toMillis?: () => number } | undefined)?.toMillis?.() || 0;
+        const lastReadMs = conv.lastReadMsByUid?.[uid] || 0;
+        if (updatedMs > lastReadMs && conv.lastMessageText) {
+          total += 1;
+        }
+      }
+    }
+    return total;
+  }, [conversations, uid]);
 
   // WebRTC cleanup helper
   const cleanupCallMedia = useCallback(() => {
@@ -1077,6 +1202,19 @@ export function NexoraProvider({ children }: { children: React.ReactNode }) {
                 else list.delete(fromUid);
                 return { ...prev, [convId]: Array.from(list) };
               });
+              return;
+            }
+
+            if (type === 'message:notify') {
+              const convId = String(msg.conversationId || '');
+              if (convId && convId === activeOpenConvIdRef.current) return;
+              if (convId && mutedConvIdsRef.current.has(convId)) return;
+              if (notifSoundPrefsRef.current.enabled && !notifSoundPrefsRef.current.quiet) {
+                playNexoraSound(notifSoundPrefsRef.current.tone);
+              }
+              const senderName = String(msg.senderName || 'New message');
+              const previewText = String(msg.previewText || '');
+              showToast(previewText ? `${senderName}: ${previewText}` : senderName, 'info');
               return;
             }
 
@@ -2039,6 +2177,10 @@ export function NexoraProvider({ children }: { children: React.ReactNode }) {
     blocks,
     notifications,
     unreadNotifications,
+    conversations,
+    unreadMessagesCount,
+    setActiveOpenConversationId,
+    enableWebPush,
     bookmarks,
     notes,
     onlineUids,
