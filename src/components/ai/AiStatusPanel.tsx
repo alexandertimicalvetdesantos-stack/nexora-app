@@ -54,43 +54,34 @@ function formatTime(ts: number | null | undefined): string {
 }
 
 function StatusBadge({ p }: { p: AiProviderStatus }) {
-  const st =
-    p.status ||
-    (!p.configured
-      ? 'unconfigured'
-      : p.verified && !p.coolingDown
+  const availability =
+    p.availabilityStatus ||
+    (!p.configured || p.lastErrorCode === 'API_KEY_INVALID' || p.lastErrorCode === 'PERMISSION_DENIED'
+      ? 'configuration_required'
+      : p.status === 'connected' || (p.verified && !p.coolingDown)
         ? 'connected'
-        : p.testedAt
-          ? 'unavailable'
-          : 'not_tested');
+        : 'temporarily_unavailable');
 
-  if (st === 'connected') {
+  if (availability === 'connected') {
     return (
-      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-semibold bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30">
+      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-semibold bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30 whitespace-nowrap">
         <CheckCircle2 className="w-3 h-3" />
         Connected
       </span>
     );
   }
-  if (st === 'unavailable') {
+  if (availability === 'configuration_required') {
     return (
-      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-semibold bg-red-500/15 text-red-700 dark:text-red-300 border border-red-500/30">
-        <XCircle className="w-3 h-3" />
-        Unavailable
-      </span>
-    );
-  }
-  if (st === 'not_tested') {
-    return (
-      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-semibold bg-slate-500/15 text-slate-700 dark:text-slate-300 border border-slate-400/30">
-        <HelpCircle className="w-3 h-3" />
-        Not Tested
+      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-semibold bg-amber-500/15 text-amber-800 dark:text-amber-300 border border-amber-500/30 whitespace-nowrap">
+        <AlertTriangle className="w-3 h-3" />
+        Configuration Required
       </span>
     );
   }
   return (
-    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-semibold bg-amber-500/10 text-amber-700 dark:text-amber-300 border border-amber-500/25">
-      Not Configured
+    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-semibold bg-red-500/15 text-red-700 dark:text-red-300 border border-red-500/30 whitespace-nowrap">
+      <XCircle className="w-3 h-3" />
+      Temporarily Unavailable
     </span>
   );
 }
@@ -134,7 +125,7 @@ export function AiStatusPanel({
     };
   }, [activeTab]);
 
-  const handleTest = async (target: 'all' | 'gemini' | 'groq' | 'openai' | 'anthropic') => {
+  const handleTest = async (target: 'all' | 'openai') => {
     setTestingTarget(target);
     setNotice(null);
     try {
@@ -165,7 +156,7 @@ export function AiStatusPanel({
     }
   };
 
-  const handleSetPrimary = async (id: 'gemini' | 'groq' | 'openai' | 'anthropic') => {
+  const handleSetPrimary = async (id: 'openai') => {
     if (!isAdmin) return;
     setSwitchingProvider(id);
     setNotice(null);
@@ -218,12 +209,12 @@ export function AiStatusPanel({
         {/* Header */}
         <div className="flex items-center justify-between px-4 sm:px-5 py-3.5 border-b border-gray-200 dark:border-gray-800 bg-gradient-to-r from-purple-600/10 via-pink-500/10 to-orange-500/10">
           <div className="flex items-center gap-2.5">
-            <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-[#4285F4] via-[#9B72CB] to-[#D96570] text-white flex items-center justify-center shadow-sm">
+            <div className="w-9 h-9 rounded-xl nexora-gradient text-white flex items-center justify-center shadow-sm">
               <Server className="w-4.5 h-4.5" />
             </div>
             <div>
               <h2 className="text-sm sm:text-base font-bold text-gray-900 dark:text-white">
-                Google Gemini API Status &amp; Controls
+                OpenAI ChatGPT API Status &amp; Controls
               </h2>
               <p className="text-[11px] text-gray-500 dark:text-gray-400">
                 Real live checks only — statuses are never fabricated.
@@ -362,11 +353,11 @@ export function AiStatusPanel({
                 </div>
               </div>
 
-              {/* Direct Google Gemini Model Order */}
+              {/* Direct OpenAI ChatGPT Model Order */}
               <div className="text-xs text-gray-600 dark:text-gray-300 flex flex-wrap items-center gap-1.5">
                 <span className="font-semibold text-gray-800 dark:text-gray-100">Provider:</span>
-                <span className="font-semibold px-2 py-0.5 rounded bg-blue-100 dark:bg-blue-900/40 text-blue-800 dark:text-blue-200">
-                  Google Gemini (Direct Only)
+                <span className="font-semibold px-2 py-0.5 rounded bg-purple-100 dark:bg-purple-900/40 text-purple-800 dark:text-purple-200">
+                  OpenAI ChatGPT
                 </span>
                 {status?.fallbackOrder && status.fallbackOrder.length > 0 && (
                   <>
@@ -481,8 +472,8 @@ export function AiStatusPanel({
               )}
 
               <p className="text-[11px] text-gray-500 dark:text-gray-400">
-                NEXORA connects directly to the official Google Gemini API using your server-side{' '}
-                <code className="font-mono">GEMINI_API_KEY</code> secret (never exposed to browser code) and never silently switches to another AI provider. Usage is subject to Google Gemini API rate limits and project quota.
+                NEXORA connects directly to the official OpenAI ChatGPT API using your server-side{' '}
+                <code className="font-mono">OPENAI_API_KEY</code> environment variable (never exposed to browser code). Usage is subject to OpenAI API rate limits and project quota.
               </p>
             </>
           ) : (

@@ -37,23 +37,26 @@ import { AuthSplash } from './components/AuthSplash';
 import { Avatar } from './components/Avatar';
 import { HomeFeedView } from './components/HomeFeedView';
 import { PWAInstallButton, OfflineIndicator } from './components/PWAInstallPrompt';
-import { UNIVERSE_CATEGORIES, UNIVERSE_FEATURES, UNIVERSE_FEATURE_MAP } from './data/universeCatalog';
+import { UNIVERSE_FEATURE_MAP } from './data/universeCatalog';
 import { formatAuthError, formatLastSeen } from './lib/firebase';
 import type { MainTab, PostDoc, SecondaryView } from './types';
+
+import type { ExploreFilterTab } from './components/NexoraExploreView';
 
 // Code-split heavy views so initial startup on Android / mobile is fast
 const CallOverlay = lazy(() => import('./components/CallOverlay').then((m) => ({ default: m.CallOverlay })));
 const ReelsView = lazy(() => import('./components/ReelsView').then((m) => ({ default: m.ReelsView })));
 const MessagesView = lazy(() => import('./components/MessagesView').then((m) => ({ default: m.MessagesView })));
-const FriendsView = lazy(() => import('./components/FriendsView').then((m) => ({ default: m.FriendsView })));
+const NexoraExploreView = lazy(() =>
+  import('./components/NexoraExploreView').then((m) => ({ default: m.NexoraExploreView }))
+);
 const ProfileView = lazy(() => import('./components/ProfileView').then((m) => ({ default: m.ProfileView })));
-const GiminiView = lazy(() => import('./components/GiminiView').then((m) => ({ default: m.GiminiView })));
+const AskChatGptView = lazy(() => import('./components/AskChatGptView').then((m) => ({ default: m.AskChatGptView })));
 const MusicLibrary = lazy(() => import('./components/MusicLibraryModal').then((m) => ({ default: m.MusicLibrary })));
 const NexoraUniverseView = lazy(() =>
   import('./components/universe/NexoraUniverseView').then((m) => ({ default: m.NexoraUniverseView }))
 );
 const GlobalExploreView = lazy(() => import('./components/global/GlobalExploreView'));
-const ExploreView = lazy(() => import('./components/SecondaryHubViews').then((m) => ({ default: m.ExploreView })));
 const NotificationsView = lazy(() =>
   import('./components/SecondaryHubViews').then((m) => ({ default: m.NotificationsView }))
 );
@@ -122,9 +125,20 @@ function NexoraShell() {
   } = useNexora();
 
   const initialRoute = parseUniverseHash();
+  const initialGroupFromUrl = (() => {
+    try {
+      return new URLSearchParams(window.location.search).get('group');
+    } catch {
+      return null;
+    }
+  })();
   const [mainTab, setMainTab] = useState<MainTab>('home');
-  const [secondary, setSecondary] = useState<SecondaryView>(initialRoute.inUniverse ? 'universe' : null);
+  const [exploreSection, setExploreSection] = useState<ExploreFilterTab | undefined>(undefined);
+  const [secondary, setSecondary] = useState<SecondaryView>(
+    initialRoute.inUniverse ? 'universe' : initialGroupFromUrl ? 'communities' : null
+  );
   const [universeFeatureId, setUniverseFeatureId] = useState<string | null>(initialRoute.featureId);
+  const [deepLinkGroupId, setDeepLinkGroupId] = useState<string | null>(initialGroupFromUrl);
   const [viewingUid, setViewingUid] = useState<string | null>(null);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [activeConvId, setActiveConvId] = useState<string | null>(null);
@@ -225,13 +239,29 @@ function NexoraShell() {
     clearUniverseHash();
     setSecondary(null);
     setViewingUid(null);
+    if (tab !== 'explore') {
+      setExploreSection(undefined);
+    }
     setMainTab(tab);
+    setDrawerOpen(false);
+  };
+
+  const openExploreSection = (section: ExploreFilterTab = 'all') => {
+    clearUniverseHash();
+    setSecondary(null);
+    setViewingUid(null);
+    setExploreSection(section);
+    setMainTab('explore');
     setDrawerOpen(false);
   };
 
   const navigateSecondary = (view: SecondaryView) => {
     if (view === 'universe') {
       openUniverse(null);
+      return;
+    }
+    if (view === 'explore') {
+      openExploreSection('all');
       return;
     }
     clearUniverseHash();
@@ -270,7 +300,7 @@ function NexoraShell() {
     { id: 'home', label: 'Home', icon: Home },
     { id: 'reels', label: 'Reels', icon: Film },
     { id: 'message', label: 'Message', icon: MessageCircle, badge: unreadMessagesCount },
-    { id: 'friends', label: 'Friends', icon: Users, badge: pendingReqCount },
+    { id: 'explore', label: 'NEXORA Explore', icon: Compass, badge: pendingReqCount },
     { id: 'profile', label: 'Profile', icon: UserIcon },
   ];
 
@@ -311,10 +341,9 @@ function NexoraShell() {
   const menuItems: Array<{ id: SecondaryView; label: string; icon: typeof Compass; badge?: number }> = [
     { id: 'global_explore', label: 'Global Explore', icon: Globe },
     { id: 'universe', label: 'NEXORA Universe', icon: Orbit },
-    { id: 'explore', label: 'Explore & Search', icon: Search },
-    { id: 'gimini', label: 'Google Gemini', icon: Sparkles },
+    { id: 'chatgpt', label: 'Ask ChatGPT', icon: Sparkles },
     { id: 'music', label: 'Music Library', icon: Music2 },
-    { id: 'communities', label: 'Communities', icon: Compass },
+    { id: 'communities', label: 'Groups & Communities', icon: Compass },
     { id: 'events', label: 'Live & Events', icon: Calendar },
     { id: 'creator_studio', label: 'Creator Studio', icon: BarChart3 },
     { id: 'entertainment', label: 'Entertainment', icon: Gamepad2 },
@@ -363,13 +392,13 @@ function NexoraShell() {
                   onClick={() => navigateMain(t.id)}
                   className={`w-full px-3 py-2.5 rounded-xl text-sm font-semibold flex items-center justify-between transition-colors ${
                     active
-                      ? 'bg-purple-600/10 text-purple-700 dark:text-purple-300'
+                      ? 'bg-gradient-to-r from-purple-600/12 to-pink-500/12 text-purple-700 dark:text-pink-300 border border-purple-500/20'
                       : 'text-zinc-600 dark:text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800/70 hover:text-zinc-950 dark:hover:text-white'
                   }`}
                 >
-                  <span className="flex items-center gap-3">
-                    <Icon className="w-[18px] h-[18px]" />
-                    <span>{t.label}</span>
+                  <span className="flex items-center gap-3 min-w-0">
+                    <Icon className={`w-[18px] h-[18px] shrink-0 ${active ? 'text-purple-600 dark:text-pink-400' : ''}`} />
+                    <span className="truncate">{t.label}</span>
                   </span>
                   {t.badge ? (
                     <span className="font-mono text-[11px] tabular-nums text-pink-500 font-bold">{t.badge}</span>
@@ -448,8 +477,8 @@ function NexoraShell() {
               <Globe className="w-5 h-5" />
             </button>
             <button
-              onClick={() => navigateSecondary('explore')}
-              aria-label="Search"
+              onClick={() => openExploreSection('all')}
+              aria-label="NEXORA Explore"
               className="min-h-[42px] min-w-[42px] rounded-xl flex items-center justify-center text-zinc-600 dark:text-zinc-300"
             >
               <Search className="w-5 h-5" />
@@ -585,22 +614,42 @@ function NexoraShell() {
                 profilesMap={profilesMap}
               />
             ) : secondary === 'explore' ? (
-              <ExploreView
+              <NexoraExploreView
+                initialSection={exploreSection}
+                onSectionHandled={() => setExploreSection(undefined)}
                 onOpenProfile={handleOpenProfile}
-                onOpenMusic={() => navigateSecondary('music')}
+                onStartChat={handleStartChat}
                 onSharePostToMessage={handleSharePostToMessage}
+                onOpenReels={() => navigateMain('reels')}
+                onOpenCommunity={(gid) => {
+                  if (gid) setDeepLinkGroupId(gid);
+                  navigateSecondary('communities');
+                }}
                 onOpenUniverse={() => openUniverse(null)}
+                onOpenMusic={() => navigateSecondary('music')}
               />
             ) : secondary === 'notifications' ? (
               <NotificationsView onOpenProfile={handleOpenProfile} />
-            ) : secondary === 'gimini' ? (
-              <GiminiView />
+            ) : secondary === 'chatgpt' ? (
+              <AskChatGptView />
             ) : secondary === 'music' ? (
               <div className="max-w-3xl mx-auto rounded-3xl bg-white dark:bg-[#131622] border border-zinc-200 dark:border-zinc-800 p-5 sm:p-6 min-h-[75vh]">
                 <MusicLibrary embedded />
               </div>
             ) : secondary === 'communities' ? (
-              <CommunitiesView />
+              <CommunitiesView
+                initialGroupId={deepLinkGroupId}
+                onOpenProfile={handleOpenProfile}
+                onClearInitialGroup={() => {
+                  setDeepLinkGroupId(null);
+                  if (window.location.search.includes('group=')) {
+                    const params = new URLSearchParams(window.location.search);
+                    params.delete('group');
+                    const qs = params.toString();
+                    window.history.replaceState({}, '', `${window.location.pathname}${qs ? `?${qs}` : ''}${window.location.hash}`);
+                  }
+                }}
+              />
             ) : secondary === 'events' ? (
               <EventsView />
             ) : secondary === 'creator_studio' ? (
@@ -608,7 +657,7 @@ function NexoraShell() {
             ) : secondary === 'entertainment' ? (
               <EntertainmentView
                 onOpenMusic={() => navigateSecondary('music')}
-                onOpenGimini={() => navigateSecondary('gimini')}
+                onOpenChatGpt={() => navigateSecondary('chatgpt')}
               />
             ) : secondary === 'settings' ? (
               <SettingsView />
@@ -626,7 +675,7 @@ function NexoraShell() {
               <HomeFeedView
                 onOpenProfile={handleOpenProfile}
                 onSharePostToMessage={handleSharePostToMessage}
-                onOpenUniverse={() => openUniverse(null)}
+                onOpenGroups={() => navigateSecondary('communities')}
                 onOpenReels={() => navigateMain('reels')}
                 externalOpenComposer={triggerPostComposer}
                 onComposerHandled={() => setTriggerPostComposer(false)}
@@ -640,8 +689,21 @@ function NexoraShell() {
                 onClearPendingShare={() => setPendingSharePost(null)}
                 onOpenProfile={handleOpenProfile}
               />
-            ) : mainTab === 'friends' ? (
-              <FriendsView onOpenProfile={handleOpenProfile} onStartChat={handleStartChat} />
+            ) : mainTab === 'explore' ? (
+              <NexoraExploreView
+                initialSection={exploreSection}
+                onSectionHandled={() => setExploreSection(undefined)}
+                onOpenProfile={handleOpenProfile}
+                onStartChat={handleStartChat}
+                onSharePostToMessage={handleSharePostToMessage}
+                onOpenReels={() => navigateMain('reels')}
+                onOpenCommunity={(gid) => {
+                  if (gid) setDeepLinkGroupId(gid);
+                  navigateSecondary('communities');
+                }}
+                onOpenUniverse={() => openUniverse(null)}
+                onOpenMusic={() => navigateSecondary('music')}
+              />
             ) : (
               <ProfileView
                 onOpenProfile={handleOpenProfile}
@@ -662,8 +724,8 @@ function NexoraShell() {
                     Friends ({myFriends.length})
                   </h3>
                   <button
-                    onClick={() => navigateMain('friends')}
-                    className="text-[11px] font-semibold text-purple-600 dark:text-purple-400 hover:underline"
+                    onClick={() => openExploreSection('friends')}
+                    className="text-[11px] font-semibold text-purple-600 dark:text-pink-400 hover:underline"
                   >
                     See all
                   </button>
@@ -709,38 +771,38 @@ function NexoraShell() {
                   <ArrowUpRight className="w-3.5 h-3.5 opacity-80 group-hover:translate-x-0.5 group-hover:-translate-y-0.5 transition-transform" />
                 </div>
                 <p className="text-xs text-white/90 leading-relaxed">
-                  10 live planetary tools — Weather, Google Maps, 3D Earth, World Clock, AQI, Sun, News &amp; Earth Alerts.
+                  Live planetary tools — Weather, Google Maps, 3D Earth, World Clock, AQI, Sun, News &amp; Earth Alerts.
                 </p>
               </button>
 
-              {/* Quick NEXORA UNIVERSE hub card */}
+              {/* Quick Groups & Communities card */}
               <button
-                onClick={() => openUniverse(null)}
-                className="group w-full text-left rounded-3xl bg-gradient-to-br from-[#2E1065] via-[#6D28D9] to-[#EC4899] text-white p-4 shadow-md shadow-purple-600/15 hover:opacity-95 transition-opacity"
+                onClick={() => navigateSecondary('communities')}
+                className="group w-full text-left rounded-3xl bg-gradient-to-br from-purple-700 via-pink-600 to-orange-500 text-white p-4 shadow-md shadow-purple-600/15 hover:opacity-95 transition-opacity"
               >
                 <div className="flex items-center justify-between mb-1.5">
                   <span className="flex items-center gap-2">
-                    <Orbit className="w-4 h-4" />
-                    <span className="text-xs font-display font-bold">NEXORA UNIVERSE</span>
+                    <Compass className="w-4 h-4" />
+                    <span className="text-xs font-display font-bold">NEXORA MODERN GROUPS</span>
                   </span>
                   <ArrowUpRight className="w-3.5 h-3.5 opacity-80 group-hover:translate-x-0.5 group-hover:-translate-y-0.5 transition-transform" />
                 </div>
-                <p className="text-xs text-white/85 leading-relaxed">
-                  {UNIVERSE_CATEGORIES.length} worlds &amp; {UNIVERSE_FEATURES.length} modules — Live Sports, Score Prediction, AI Twin, Friendship Galaxy &amp; more.
+                <p className="text-xs text-white/90 leading-relaxed">
+                  Create groups, manage members &amp; admins, review join requests, and share invite links.
                 </p>
               </button>
 
-              {/* Quick Google Gemini card */}
+              {/* Quick Ask ChatGPT card */}
               <button
-                onClick={() => navigateSecondary('gimini')}
-                className="w-full text-left rounded-3xl bg-white dark:bg-[#131622] border border-zinc-200 dark:border-zinc-800 p-4 hover:border-blue-500/50 transition-colors"
+                onClick={() => navigateSecondary('chatgpt')}
+                className="w-full text-left rounded-3xl bg-white dark:bg-[#131622] border border-zinc-200 dark:border-zinc-800 p-4 hover:border-purple-500/50 transition-colors"
               >
-                <div className="flex items-center gap-2 text-blue-600 dark:text-blue-400 mb-1.5">
+                <div className="flex items-center gap-2 text-purple-600 dark:text-purple-400 mb-1.5">
                   <Sparkles className="w-4 h-4" />
-                  <span className="text-xs font-display font-bold">Google Gemini</span>
+                  <span className="text-xs font-display font-bold">Ask ChatGPT</span>
                 </div>
                 <p className="text-xs text-zinc-600 dark:text-zinc-400 leading-relaxed">
-                  Ask &ldquo;Who is the founder of NEXORA?&rdquo;, generate captions, translate messages, or chat with Google Gemini.
+                  Ask &ldquo;Who is the founder of NEXORA?&rdquo;, get fast answers in Nepali &amp; 50+ languages, or study with OpenAI ChatGPT.
                 </p>
               </button>
 
@@ -784,7 +846,7 @@ function NexoraShell() {
         </div>
       )}
 
-      {/* Mobile Bottom Navigation Bar — Home | Reels | Message | Friends | Profile */}
+      {/* Mobile Bottom Navigation Bar — Home | Reels | Message | NEXORA Explore | Profile */}
       <nav
         aria-label="Primary navigation"
         className="lg:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 dark:bg-[#0F121D]/95 backdrop-blur-md border-t border-zinc-200 dark:border-zinc-800 pb-safe"
@@ -797,14 +859,24 @@ function NexoraShell() {
               <button
                 key={t.id}
                 onClick={() => navigateMain(t.id)}
-                className={`relative min-h-[44px] flex flex-col items-center justify-center gap-0.5 transition-colors ${
-                  active ? 'text-purple-600 dark:text-purple-400' : 'text-zinc-500 dark:text-zinc-400'
+                className={`relative min-h-[44px] px-0.5 flex flex-col items-center justify-center gap-0.5 transition-colors ${
+                  active
+                    ? 'text-purple-600 dark:text-pink-400'
+                    : 'text-zinc-500 dark:text-zinc-400'
                 }`}
               >
-                <Icon className="w-5 h-5" />
-                <span className="text-[10px] font-semibold tracking-tight whitespace-nowrap">{t.label}</span>
+                {active && (
+                  <span
+                    aria-hidden="true"
+                    className="absolute top-0 w-7 h-0.5 rounded-full bg-gradient-to-r from-purple-600 to-pink-500"
+                  />
+                )}
+                <Icon className="w-5 h-5 shrink-0" />
+                <span className="text-[9.5px] sm:text-[10px] font-semibold tracking-tight whitespace-nowrap truncate max-w-full">
+                  {t.label}
+                </span>
                 {t.badge ? (
-                  <span className="absolute top-1.5 right-5 w-2 h-2 rounded-full bg-pink-500" />
+                  <span className="absolute top-1.5 right-3.5 w-2 h-2 rounded-full bg-pink-500" />
                 ) : null}
               </button>
             );
@@ -844,16 +916,16 @@ function NexoraShell() {
 
             <div className="mt-4 space-y-1">
               <button
-                onClick={() => navigateMain('friends')}
+                onClick={() => openExploreSection('friends')}
                 className={`w-full min-h-[44px] px-3 rounded-xl text-sm font-medium flex items-center justify-between ${
-                  !secondary && mainTab === 'friends'
-                    ? 'bg-purple-600/10 text-purple-600 dark:text-purple-400'
+                  !secondary && mainTab === 'explore' && exploreSection === 'friends'
+                    ? 'bg-purple-600/10 text-purple-600 dark:text-pink-400'
                     : 'text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800'
                 }`}
               >
                 <span className="flex items-center gap-3">
                   <Users className="w-4 h-4" />
-                  <span>Friends</span>
+                  <span>Friends Hub</span>
                 </span>
                 {pendingReqCount > 0 ? (
                   <span className="font-mono text-xs tabular-nums text-pink-500 font-bold">{pendingReqCount}</span>

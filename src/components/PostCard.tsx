@@ -37,7 +37,7 @@ import {
   arrayUnion,
 } from 'firebase/firestore';
 import { db, formatFirestoreError, formatRelativeTime, handleFirestoreError, isSafeUrl, OperationType } from '../lib/firebase';
-import { callNexoraGimini } from '../lib/api';
+import { callNexoraChatGpt } from '../lib/api';
 import { useNexora } from '../context/NexoraContext';
 import { Avatar, VerifiedBadge } from './Avatar';
 import type { CommentDoc, PostDoc } from '../types';
@@ -302,7 +302,7 @@ export function PostCard({ post, onOpenProfile, onShareToMessage }: PostCardProp
     if (!post.caption.trim()) return;
     setTranslating(true);
     try {
-      const res = await callNexoraGimini({
+      const res = await callNexoraChatGpt({
         mode: 'translate',
         prompt: post.caption,
         language: 'English',
@@ -417,7 +417,7 @@ export function PostCard({ post, onOpenProfile, onShareToMessage }: PostCardProp
                   }}
                   className="w-full px-3.5 py-2 text-left hover:bg-zinc-100 dark:hover:bg-zinc-800 flex items-center gap-2"
                 >
-                  <Languages className="w-3.5 h-3.5" /> {translated ? 'Show original' : 'Translate with Gemini'}
+                  <Languages className="w-3.5 h-3.5" /> {translated ? 'Show original' : 'Translate with ChatGPT'}
                 </button>
               )}
               {!isOwner && (
@@ -482,7 +482,7 @@ export function PostCard({ post, onOpenProfile, onShareToMessage }: PostCardProp
               </p>
             )
           )}
-          {translating && <p className="text-xs text-blue-500">Translating with Google Gemini...</p>}
+          {translating && <p className="text-xs text-blue-500">Translating with ChatGPT...</p>}
           {post.hashtags && post.hashtags.length > 0 && (
             <p className="text-xs text-purple-600 dark:text-purple-400 flex flex-wrap gap-x-2 gap-y-0.5">
               {post.hashtags.map((tag) => (

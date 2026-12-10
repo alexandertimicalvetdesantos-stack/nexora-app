@@ -47,7 +47,7 @@ import {
 } from 'firebase/firestore';
 import { db, formatRelativeTime, handleFirestoreError, isSafeUrl, OperationType } from '../../lib/firebase';
 import {
-  callNexoraGimini,
+  callNexoraChatGpt,
   fetchSportsScoreboard,
   streamNexoraAI,
   uploadMediaFiles,
@@ -1866,7 +1866,7 @@ export function MultiplayerQuizBattleScreen() {
     if (!topic.trim() || !myUid || generating) return;
     setGenerating(true);
     try {
-      const res = await callNexoraGimini({
+      const res = await callNexoraChatGpt({
         mode: 'chat',
         prompt: `Generate exactly 5 challenging multiple-choice trivia questions about "${topic.trim()}". Return STRICT valid JSON only (no markdown backticks) in this exact format: [{"q":"Question?","options":["A","B","C","D"],"answerIndex":0}]`,
       });

@@ -38,7 +38,7 @@ import {
   serverTimestamp,
 } from 'firebase/firestore';
 import { db, handleFirestoreError, isSafeUrl, OperationType } from '../../lib/firebase';
-import { callNexoraGimini, fetchSportsNews, transcribeAudioWithGemini, type SportsNewsArticle } from '../../lib/api';
+import { callNexoraChatGpt, fetchSportsNews, transcribeAudioWithOpenAi, type SportsNewsArticle } from '../../lib/api';
 import { useNexora } from '../../context/NexoraContext';
 import { Avatar } from '../Avatar';
 import type { ConversationDoc, MessageDoc, PostDoc } from '../../types';
@@ -59,7 +59,7 @@ export function UniversalLanguageBridgeScreen() {
     if (!sourceText.trim() || busy) return;
     setBusy(true);
     try {
-      const res = await callNexoraGimini({ mode: 'translate', prompt: sourceText.trim(), language: targetLang });
+      const res = await callNexoraChatGpt({ mode: 'translate', prompt: sourceText.trim(), language: targetLang });
       setTranslated(res.text);
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Translation failed.', 'error');
@@ -74,7 +74,7 @@ export function UniversalLanguageBridgeScreen() {
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h2 className="font-display font-bold text-lg">Universal Language Bridge</h2>
-            <p className="text-xs text-zinc-500">Live Gemini translation across global &amp; regional languages.</p>
+            <p className="text-xs text-zinc-500">Live ChatGPT translation across global &amp; regional languages.</p>
           </div>
           <select
             value={targetLang}
@@ -142,7 +142,7 @@ export function AIMessageTwinScreen({ onOpenConversation }: { onOpenConversation
     if (!incomingMsg.trim() || busy) return;
     setBusy(true);
     try {
-      const res = await callNexoraGimini({
+      const res = await callNexoraChatGpt({
         mode: 'write',
         prompt: `Draft a single natural, ${tone} reply that ${myProfile?.displayName || 'the user'} can review and edit before sending to a friend who wrote: "${incomingMsg.trim()}". Return only the suggested reply text.`,
       });
@@ -281,12 +281,12 @@ export function AIMessageTwinScreen({ onOpenConversation }: { onOpenConversation
   );
 }
 
-/* ===================== VOICE-TO-TEXT & GEMINI AUDIO TRANSCRIPTION ===================== */
+/* ===================== VOICE-TO-TEXT & OPENAI WHISPER AUDIO TRANSCRIPTION ===================== */
 export function VoiceToTextScreen() {
   const { showToast } = useNexora();
   const [transcript, setTranscript] = useState('');
   const [listening, setListening] = useState(false);
-  const [recordingGemini, setRecordingGemini] = useState(false);
+  const [recordingAudio, setRecordingAudio] = useState(false);
   const [transcribing, setTranscribing] = useState(false);
   const [lang, setLang] = useState('en-US');
   const recRef = useRef<{ stop: () => void } | null>(null);
@@ -307,7 +307,7 @@ export function VoiceToTextScreen() {
       return;
     }
     if (!SpeechRecognitionCtor) {
-      showToast('Live browser dictation is unavailable here—use Gemini Audio Transcribe below!', 'info');
+      showToast('Live browser dictation is unavailable here—use AI Audio Transcribe below!', 'info');
       return;
     }
     const rec = new SpeechRecognitionCtor() as {
@@ -355,13 +355,13 @@ export function VoiceToTextScreen() {
         reader.readAsDataURL(blob);
       });
       const mimeType = (blob.type || 'audio/webm').split(';')[0];
-      const res = await transcribeAudioWithGemini({
+      const res = await transcribeAudioWithOpenAi({
         data: base64,
         mimeType,
         language: lang,
       });
       setTranscript((prev) => (prev ? `${prev}\n${res.text}` : res.text));
-      showToast('Transcribed with Gemini Audio!', 'success');
+      showToast('Transcribed with OpenAI Whisper!', 'success');
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Transcription failed.', 'error');
     } finally {
@@ -369,10 +369,10 @@ export function VoiceToTextScreen() {
     }
   };
 
-  const toggleGeminiMic = async () => {
-    if (recordingGemini) {
+  const toggleAiMic = async () => {
+    if (recordingAudio) {
       mediaRecRef.current?.stop();
-      setRecordingGemini(false);
+      setRecordingAudio(false);
       return;
     }
     if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
@@ -393,7 +393,7 @@ export function VoiceToTextScreen() {
       };
       mediaRecRef.current = mr;
       mr.start();
-      setRecordingGemini(true);
+      setRecordingAudio(true);
     } catch {
       showToast('Microphone access was denied.', 'error');
     }
@@ -409,7 +409,7 @@ export function VoiceToTextScreen() {
       <div className="rounded-3xl bg-white dark:bg-[#131622] border border-zinc-200 dark:border-zinc-800 p-6 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <p className="text-[11px] font-semibold text-purple-600 dark:text-purple-400">Live Dictation + Gemini Voice Transcription</p>
+            <p className="text-[11px] font-semibold text-purple-600 dark:text-purple-400">Live Dictation + OpenAI Voice Transcription</p>
             <h2 className="font-display font-bold text-lg">AI Voice Transcription</h2>
           </div>
           <select
@@ -429,7 +429,7 @@ export function VoiceToTextScreen() {
           rows={6}
           value={transcript}
           onChange={(e) => setTranscript(e.target.value)}
-          placeholder="Record with Gemini Voice Transcribe, upload an audio file, or tap Live Dictation..."
+          placeholder="Record with OpenAI Voice Transcribe, upload an audio file, or tap Live Dictation..."
           className="w-full px-4 py-3 rounded-2xl bg-zinc-100 dark:bg-zinc-900 text-sm resize-none"
         />
 
@@ -437,14 +437,14 @@ export function VoiceToTextScreen() {
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              onClick={toggleGeminiMic}
+              onClick={toggleAiMic}
               disabled={transcribing}
               className={`min-h-[42px] px-4 rounded-xl text-xs font-display font-semibold inline-flex items-center gap-2 disabled:opacity-50 ${
-                recordingGemini ? 'bg-red-600 text-white' : 'nexora-gradient text-white'
+                recordingAudio ? 'bg-red-600 text-white' : 'nexora-gradient text-white'
               }`}
             >
-              {transcribing ? <Loader2 className="w-4 h-4 animate-spin" /> : recordingGemini ? <MicOff className="w-4 h-4" /> : <Sparkles className="w-4 h-4" />}
-              {transcribing ? 'Transcribing...' : recordingGemini ? 'Stop & Transcribe' : 'Gemini Mic Record'}
+              {transcribing ? <Loader2 className="w-4 h-4 animate-spin" /> : recordingAudio ? <MicOff className="w-4 h-4" /> : <Sparkles className="w-4 h-4" />}
+              {transcribing ? 'Transcribing...' : recordingAudio ? 'Stop & Transcribe' : 'AI Mic Record'}
             </button>
 
             <label className="min-h-[42px] px-4 rounded-xl border border-zinc-200 dark:border-zinc-700 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer">
@@ -547,7 +547,7 @@ export function ConversationAiToolsScreen({ mode }: { mode: 'summary' | 'memory'
         .slice(-30)
         .map((m) => `${profilesMap[m.senderUid]?.displayName || 'Member'}: ${m.text}`)
         .join('\n');
-      const res = await callNexoraGimini({
+      const res = await callNexoraChatGpt({
         mode: 'chat',
         prompt: `Summarize the key points, decisions, and action items from this conversation in concise bullet points:\n\n${transcript}`,
       });
@@ -866,7 +866,7 @@ export function DreamToReelScreen() {
     if (!idea.trim() || busy) return;
     setBusy(true);
     try {
-      const res = await callNexoraGimini({
+      const res = await callNexoraChatGpt({
         mode: 'chat',
         prompt: `Create a crisp ${duration} vertical Reel blueprint for this idea: "${idea.trim()}". Include:
 1. Hook (first 2 seconds)
@@ -952,7 +952,7 @@ export function TrustShieldAiScreen() {
     if (!sample.trim() || busy) return;
     setBusy(true);
     try {
-      const res = await callNexoraGimini({ mode: 'moderate', prompt: sample.trim() });
+      const res = await callNexoraChatGpt({ mode: 'moderate', prompt: sample.trim() });
       setVerdict(res.text);
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Scan failed.', 'error');
@@ -1009,7 +1009,7 @@ export function FutureAcademyScreen() {
     if (!topic.trim() || busy) return;
     setBusy(true);
     try {
-      const res = await callNexoraGimini({
+      const res = await callNexoraChatGpt({
         mode: 'chat',
         prompt: `Create a crisp, engaging ${level}-level micro-lesson on "${topic.trim()}". Include:
 - 3 core concepts in plain language
@@ -1031,7 +1031,7 @@ export function FutureAcademyScreen() {
           <GraduationCap className="w-6 h-6 text-purple-600 dark:text-purple-400" />
           <div>
             <h2 className="font-display font-bold text-lg">NEXORA Future Academy</h2>
-            <p className="text-xs text-zinc-500">Interactive micro-lessons and quizzes generated live by Google Gemini.</p>
+            <p className="text-xs text-zinc-500">Interactive micro-lessons and quizzes generated live by OpenAI ChatGPT.</p>
           </div>
         </div>
         <div className="flex flex-col sm:flex-row gap-2.5">
@@ -1103,7 +1103,7 @@ export function LifeAssistantScreen() {
     if (open.length === 0 || busy) return;
     setBusy(true);
     try {
-      const res = await callNexoraGimini({
+      const res = await callNexoraChatGpt({
         mode: 'chat',
         prompt: `Organize these tasks into a calm, realistic focus plan for today (top 1 priority, quick wins, and pacing tip):\n- ${open.join('\n- ')}`,
       });
@@ -1121,7 +1121,7 @@ export function LifeAssistantScreen() {
         <div className="flex items-center justify-between gap-2">
           <div>
             <h2 className="font-display font-bold text-lg">Daily Focus Planner</h2>
-            <p className="text-xs text-zinc-500">Keep track of priorities and ask Gemini to sequence your day.</p>
+            <p className="text-xs text-zinc-500">Keep track of priorities and ask ChatGPT to sequence your day.</p>
           </div>
           <button
             type="button"

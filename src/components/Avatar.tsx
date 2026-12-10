@@ -1,6 +1,6 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { BadgeCheck } from 'lucide-react';
-import { isSafeUrl } from '../lib/firebase';
+import { isSafeUrl, normalizeMediaUrl } from '../lib/firebase';
 import type { Profile } from '../types';
 
 interface AvatarProps {
@@ -51,15 +51,22 @@ export function Avatar({
   className = '',
   onClick,
 }: AvatarProps) {
+  const normalizedSrc = normalizeMediaUrl(src);
   const [failed, setFailed] = useState(false);
-  const initials = name
-    .trim()
-    .split(/\s+/)
-    .slice(0, 2)
-    .map((p) => p[0]?.toUpperCase() || '')
-    .join('') || 'N';
 
-  const validSrc = !failed && isSafeUrl(src) ? src : undefined;
+  useEffect(() => {
+    setFailed(false);
+  }, [normalizedSrc]);
+
+  const initials =
+    name
+      .trim()
+      .split(/\s+/)
+      .slice(0, 2)
+      .map((p) => p[0]?.toUpperCase() || '')
+      .join('') || 'N';
+
+  const validSrc = !failed && isSafeUrl(normalizedSrc) ? normalizedSrc : undefined;
   const activeFrameClass = frame && frame !== 'none' ? FRAME_CLASS_MAP[frame] : ring ? 'p-[2px] nexora-ring' : '';
   const hasBorderMask = Boolean(activeFrameClass);
 

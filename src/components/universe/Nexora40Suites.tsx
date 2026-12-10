@@ -35,7 +35,7 @@ import {
   where,
 } from 'firebase/firestore';
 import { db, formatRelativeTime, handleFirestoreError, isSafeUrl, OperationType } from '../../lib/firebase';
-import { callNexoraGimini, searchMusicCatalogue, uploadMediaFiles } from '../../lib/api';
+import { callNexoraChatGpt, searchMusicCatalogue, uploadMediaFiles } from '../../lib/api';
 import { useNexora } from '../../context/NexoraContext';
 import { Avatar } from '../Avatar';
 import type { MusicTrack } from '../../types';
@@ -285,7 +285,7 @@ Mutual friends: ${friendsCount}
 Requested category: ${focus}
 
 Format as 4 crisp numbered ideas with a catchy hook and why friends will love it.`;
-      const res = await callNexoraGimini({ mode: 'chat', prompt });
+      const res = await callNexoraChatGpt({ mode: 'chat', prompt });
       setOutput(res.text);
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Unable to fetch recommendations.', 'error');
@@ -368,7 +368,7 @@ Respond in 3 short parts:
 1. Natural ${targetLang} reply (with English translation in parentheses)
 2. Gentle grammar/vocabulary tip on their message (or praise if great)
 3. One follow-up question in ${targetLang} to keep the chat going.`;
-      const res = await callNexoraGimini({ mode: 'translate', language: targetLang, prompt });
+      const res = await callNexoraChatGpt({ mode: 'translate', language: targetLang, prompt });
       setTurns((prev) => [...prev, { role: 'tutor', text: res.text }]);
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Language coach error.', 'error');
@@ -384,7 +384,7 @@ Respond in 3 short parts:
           <h2 className="font-display font-bold text-lg flex items-center gap-2">
             <Languages className="w-5 h-5 text-pink-500" /> AI Language Practice
           </h2>
-          <p className="text-xs text-zinc-500">Practice real conversations with instant corrections and translations from Gemini.</p>
+          <p className="text-xs text-zinc-500">Practice real conversations with instant corrections and translations from ChatGPT.</p>
         </div>
         <div className="flex gap-2">
           <select
@@ -483,7 +483,7 @@ export function AiAccessibilityHelperCard() {
       setImgPreview(dataUrl);
       setImgBusy(true);
       try {
-        const res = await callNexoraGimini({
+        const res = await callNexoraChatGpt({
           mode: 'alt_text',
           prompt: 'Provide a clear, screen-reader-friendly description of this image (1 short alt-text sentence followed by 2 sentences of helpful visual context).',
           image: { mimeType, data: parts[1] },
@@ -502,7 +502,7 @@ export function AiAccessibilityHelperCard() {
     if (!rawText.trim() || textBusy) return;
     setTextBusy(true);
     try {
-      const res = await callNexoraGimini({
+      const res = await callNexoraChatGpt({
         mode: 'write',
         prompt: `Rewrite the following text into calm, clear, accessible plain language (short sentences, zero jargon):\n\n${rawText.trim()}`,
       });

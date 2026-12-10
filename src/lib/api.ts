@@ -138,7 +138,7 @@ async function safeFetch(url: string, init?: RequestInit): Promise<Response> {
   }
 }
 
-async function getAuthHeader(): Promise<Record<string, string>> {
+async function getAuthHeader(forceRefresh = false): Promise<Record<string, string>> {
   const user = auth.currentUser;
   if (!user) {
     throw new ApiClientError('You must be signed in to use this feature.', {
@@ -147,8 +147,25 @@ async function getAuthHeader(): Promise<Record<string, string>> {
       retryable: false,
     });
   }
-  const token = await user.getIdToken();
+  const token = await user.getIdToken(forceRefresh);
   return { Authorization: `Bearer ${token}` };
+}
+
+async function fetchWithAuthRetry(
+  url: string,
+  buildInit: (authHeaders: Record<string, string>) => RequestInit
+): Promise<Response> {
+  const headers = await getAuthHeader(false);
+  let res = await safeFetch(url, buildInit(headers));
+  if (res.status === 401 && auth.currentUser) {
+    try {
+      const freshHeaders = await getAuthHeader(true);
+      res = await safeFetch(url, buildInit(freshHeaders));
+    } catch {
+      // Keep original 401 response for structured error reporting
+    }
+  }
+  return res;
 }
 
 export async function uploadMediaFiles(files: File[]): Promise<
@@ -168,6 +185,108 @@ export async function uploadMediaFiles(files: File[]): Promise<
     files?: Array<{ url: string; mimeType: string; size: number; originalName: string }>;
   }>(res, '/api/uploads');
   return data.files || [];
+}
+
+export async function uploadMediaFilesWithProgress(
+  files: File[],
+  onProgress?: (pct: number) => void
+): Promise<Array<{ url: string; mimeType: string; size: number; originalName: string }>> {
+  const headers = await getAuthHeader();
+  const form = new FormData();
+  for (const file of files) {
+    form.append('files', file);
+  }
+
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', '/api/uploads');
+    if (headers.Authorization) {
+      xhr.setRequestHeader('Authorization', headers.Authorization);
+    }
+    xhr.setRequestHeader('Accept', 'application/json');
+    xhr.timeout = 90_000;
+
+    xhr.upload.onprogress = (ev) => {
+      if (ev.lengthComputable && ev.total > 0) {
+        onProgress?.(Math.min(99, Math.round((ev.loaded / ev.total) * 100)));
+      }
+    };
+
+    xhr.onload = () => {
+      try {
+        const parsed = JSON.parse(xhr.responseText || '{}') as {
+          files?: Array<{ url: string; mimeType: string; size: number; originalName: string }>;
+          error?: string;
+        };
+        if (xhr.status >= 200 && xhr.status < 300 && Array.isArray(parsed.files)) {
+          onProgress?.(100);
+          resolve(parsed.files);
+        } else {
+          reject(
+            new ApiClientError(parsed.error || getFriendlyStatusMessage(xhr.status, '/api/uploads'), {
+              status: xhr.status,
+              code: `HTTP_${xhr.status}`,
+              retryable: xhr.status >= 500,
+            })
+          );
+        }
+      } catch {
+        reject(
+          new ApiClientError('Upload returned an unexpected response.', {
+            status: xhr.status || 502,
+            code: 'UPLOAD_PARSE_ERROR',
+            retryable: true,
+          })
+        );
+      }
+    };
+
+    xhr.onerror = () => {
+      reject(
+        new ApiClientError('Network error while uploading media. Check your connection and retry.', {
+          status: 0,
+          code: 'NETWORK_ERROR',
+          retryable: true,
+        })
+      );
+    };
+
+    xhr.ontimeout = () => {
+      reject(
+        new ApiClientError('Upload timed out. Please retry.', {
+          status: 504,
+          code: 'TIMEOUT',
+          retryable: true,
+        })
+      );
+    };
+
+    xhr.send(form);
+  });
+}
+
+export async function fetchWebRtcIceServers(): Promise<{
+  iceServers: RTCIceServer[];
+  turnConfigured: boolean;
+}> {
+  const headers = await getAuthHeader();
+  const res = await safeFetch('/api/webrtc/ice-servers', {
+    headers: { ...headers, Accept: 'application/json' },
+    signal: AbortSignal.timeout(6000),
+  });
+  const data = await parseApiJson<{
+    iceServers?: RTCIceServer[];
+    turnConfigured?: boolean;
+  }>(res, '/api/webrtc/ice-servers');
+  return {
+    iceServers: Array.isArray(data.iceServers) && data.iceServers.length > 0
+      ? data.iceServers
+      : [
+          { urls: 'stun:stun.l.google.com:19302' },
+          { urls: 'stun:stun1.l.google.com:19302' },
+        ],
+    turnConfigured: Boolean(data.turnConfigured),
+  };
 }
 
 export async function notifyMessageRecipients(payload: {
@@ -205,7 +324,7 @@ export async function searchMusicCatalogue(
   return { tracks: data.tracks || [], source: data.source };
 }
 
-export type AiProviderId = 'auto' | 'gemini' | 'groq' | 'openai' | 'anthropic';
+export type AiProviderId = 'auto' | 'openai';
 
 export type AiStage =
   | 'connecting'
@@ -244,7 +363,7 @@ export interface UserUsageSnapshot {
 }
 
 export interface AiProviderQuota {
-  provider: 'gemini' | 'groq' | 'openai' | 'anthropic';
+  provider: 'openai';
   configured: boolean;
   status: 'healthy' | 'rate_limited' | 'quota_exhausted' | 'auth_error' | 'unavailable' | 'unconfigured';
   coolingDown: boolean;
@@ -256,12 +375,19 @@ export interface AiProviderQuota {
   estimatedCostUsd: number;
 }
 
+export type AiAvailabilityStatus =
+  | 'connected'
+  | 'configuration_required'
+  | 'temporarily_unavailable';
+
 export interface AiProviderStatus {
-  id: 'gemini' | 'groq' | 'openai' | 'anthropic';
+  id: 'openai';
   label: string;
   role?: 'primary' | 'first_fallback' | 'second_fallback' | 'optional_adapter';
   configured: boolean;
   status?: 'connected' | 'not_tested' | 'unavailable' | 'unconfigured';
+  availabilityStatus?: AiAvailabilityStatus;
+  availabilityLabel?: 'Connected' | 'Configuration Required' | 'Temporarily Unavailable';
   model: string;
   fastModel?: string;
   capabilities?: {
@@ -288,6 +414,8 @@ export interface AiProviderStatus {
 export interface AiStatusResponse {
   ok: boolean;
   configured: boolean;
+  availabilityStatus?: AiAvailabilityStatus;
+  availabilityLabel?: 'Connected' | 'Configuration Required' | 'Temporarily Unavailable';
   primaryProvider: string;
   primaryModel: string;
   fallbackOrder?: string[];
@@ -317,7 +445,7 @@ export async function fetchAiStatus(): Promise<AiStatusResponse> {
   }
   const res = await safeFetch('/api/ai/status', {
     headers,
-    signal: AbortSignal.timeout(8000),
+    signal: AbortSignal.timeout(10000),
   });
   return parseApiJson(res, '/api/ai/status');
 }
@@ -337,13 +465,12 @@ export async function testAiProviders(provider: AiProviderId | 'all' = 'all'): P
   }>;
   snapshot?: AiStatusResponse;
 }> {
-  const headers = await getAuthHeader();
-  const res = await safeFetch('/api/ai/test', {
+  const res = await fetchWithAuthRetry('/api/ai/test', (headers) => ({
     method: 'POST',
     headers: { ...headers, 'Content-Type': 'application/json', Accept: 'application/json' },
     body: JSON.stringify({ provider }),
     signal: AbortSignal.timeout(30000),
-  });
+  }));
   return parseApiJson(res, '/api/ai/test');
 }
 
@@ -370,7 +497,7 @@ export async function updateAiKnowledge(
 }
 
 export async function switchPrimaryAiProvider(
-  provider: 'gemini' | 'groq' | 'openai' | 'anthropic'
+  provider: 'openai'
 ): Promise<{ ok: boolean; primaryProvider: string; configured: boolean; snapshot: AiStatusResponse }> {
   const headers = await getAuthHeader();
   const res = await safeFetch('/api/ai/provider', {
@@ -382,7 +509,7 @@ export async function switchPrimaryAiProvider(
   return parseApiJson(res, '/api/ai/provider');
 }
 
-export async function callNexoraGimini(params: {
+export async function callNexoraChatGpt(params: {
   mode: 'chat' | 'caption' | 'hashtags' | 'write' | 'translate' | 'moderate' | 'alt_text' | 'subtitles';
   prompt: string;
   language?: string;
@@ -405,14 +532,13 @@ export async function callNexoraGimini(params: {
   failoverChain?: string[];
   userUsage?: UserUsageSnapshot;
 }> {
-  const headers = await getAuthHeader();
   const controller = new AbortController();
   const timeoutId = window.setTimeout(() => controller.abort(), 35000);
   const onExternalAbort = () => controller.abort();
   params.signal?.addEventListener('abort', onExternalAbort, { once: true });
 
   try {
-    const res = await safeFetch('/api/ai/gimini', {
+    const res = await fetchWithAuthRetry('/api/ai/chatgpt', (headers) => ({
       method: 'POST',
       headers: {
         ...headers,
@@ -429,7 +555,7 @@ export async function callNexoraGimini(params: {
         history: params.history,
       }),
       signal: controller.signal,
-    });
+    }));
     const data = await parseApiJson<{
       text?: string;
       model?: string;
@@ -443,9 +569,9 @@ export async function callNexoraGimini(params: {
       cached?: boolean;
       failoverChain?: string[];
       userUsage?: UserUsageSnapshot;
-    }>(res, '/api/ai/gimini');
+    }>(res, '/api/ai/chatgpt');
     if (typeof data.text !== 'string' || !data.text.trim()) {
-      throw new ApiClientError('Google Gemini returned an empty response. Please try again.', {
+      throw new ApiClientError('OpenAI ChatGPT returned an empty response. Please try again.', {
         status: 502,
         code: 'EMPTY_RESPONSE',
         retryable: true,
@@ -453,8 +579,8 @@ export async function callNexoraGimini(params: {
     }
     return {
       text: data.text,
-      model: data.model || 'gemini-3.1-flash-lite',
-      provider: data.provider || 'gemini',
+      model: data.model || 'gpt-4o-mini',
+      provider: data.provider || 'openai',
       taskKind: data.taskKind,
       latencyMs: data.latencyMs,
       citations: data.citations || [],
@@ -508,7 +634,6 @@ export async function streamNexoraAI(params: {
   userUsage?: UserUsageSnapshot;
   aborted?: boolean;
 }> {
-  const headers = await getAuthHeader();
   const controller = new AbortController();
   const timeoutId = window.setTimeout(() => controller.abort(), 50000);
   let userAborted = false;
@@ -521,8 +646,8 @@ export async function streamNexoraAI(params: {
   const startedAt = Date.now();
   let firstTokenAt: number | null = null;
   let fullText = '';
-  let resolvedProvider = 'gemini';
-  let resolvedModel = 'gemini-3.1-flash-lite';
+  let resolvedProvider = 'openai';
+  let resolvedModel = 'gpt-4o-mini';
   let resolvedTaskKind: string | undefined;
   let resolvedCitations: AiCitation[] = [];
   let webSearchUsed = false;
@@ -534,24 +659,36 @@ export async function streamNexoraAI(params: {
   let userUsage: UserUsageSnapshot | undefined;
 
   try {
-    const res = await fetch('/api/ai/stream', {
-      method: 'POST',
-      headers: {
-        ...headers,
-        'Content-Type': 'application/json',
-        Accept: 'text/event-stream, application/json',
-      },
-      body: JSON.stringify({
-        mode: params.mode,
-        prompt: params.prompt,
-        language: params.language || 'auto',
-        provider: params.provider || 'auto',
-        webSearch: params.webSearch || 'auto',
-        image: params.image,
-        history: params.history,
-      }),
-      signal: controller.signal,
-    });
+    const headers = await getAuthHeader(false);
+    const makeStreamRequest = (authHdr: Record<string, string>) =>
+      fetch('/api/ai/stream', {
+        method: 'POST',
+        headers: {
+          ...authHdr,
+          'Content-Type': 'application/json',
+          Accept: 'text/event-stream, application/json',
+        },
+        body: JSON.stringify({
+          mode: params.mode,
+          prompt: params.prompt,
+          language: params.language || 'auto',
+          provider: params.provider || 'auto',
+          webSearch: params.webSearch || 'auto',
+          image: params.image,
+          history: params.history,
+        }),
+        signal: controller.signal,
+      });
+
+    let res = await makeStreamRequest(headers);
+    if (res.status === 401 && auth.currentUser) {
+      try {
+        const freshHeaders = await getAuthHeader(true);
+        res = await makeStreamRequest(freshHeaders);
+      } catch {
+        // Keep 401 response
+      }
+    }
 
     const contentType = (res.headers.get('content-type') || '').toLowerCase();
     if (!res.ok || !contentType.includes('text/event-stream')) {
@@ -689,7 +826,7 @@ export async function streamNexoraAI(params: {
     }
 
     if (!fullText.trim()) {
-      throw new ApiClientError('Google Gemini returned an empty response. Please retry.', {
+      throw new ApiClientError('OpenAI ChatGPT returned an empty response. Please retry.', {
         status: 502,
         code: 'EMPTY_RESPONSE',
         retryable: true,
@@ -734,14 +871,14 @@ export async function streamNexoraAI(params: {
     }
     if (err instanceof ApiClientError) throw err;
     if (err instanceof DOMException && err.name === 'AbortError') {
-      throw new ApiClientError('The AI request timed out. Please retry.', {
+      throw new ApiClientError('The ChatGPT request timed out. Please retry.', {
         status: 504,
         code: 'TIMEOUT',
         retryable: true,
       });
     }
     throw new ApiClientError(
-      err instanceof Error ? err.message : 'Unable to reach Google Gemini.',
+      err instanceof Error ? err.message : 'Unable to reach OpenAI ChatGPT.',
       { status: 0, code: 'NETWORK_ERROR', retryable: true }
     );
   } finally {
@@ -899,7 +1036,7 @@ export async function verifySportsPrediction(payload: {
   return parseApiJson(res, '/api/sports/verify-prediction');
 }
 
-export async function transcribeAudioWithGemini(payload: {
+export async function transcribeAudioWithOpenAi(payload: {
   mimeType: string;
   data: string;
   language?: string;
@@ -910,12 +1047,11 @@ export async function transcribeAudioWithGemini(payload: {
   model: string;
   latencyMs: number;
 }> {
-  const headers = await getAuthHeader();
-  const res = await safeFetch('/api/ai/transcribe', {
+  const res = await fetchWithAuthRetry('/api/ai/transcribe', (headers) => ({
     method: 'POST',
     headers: { ...headers, 'Content-Type': 'application/json', Accept: 'application/json' },
     body: JSON.stringify(payload),
     signal: AbortSignal.timeout(45000),
-  });
+  }));
   return parseApiJson(res, '/api/ai/transcribe');
 }

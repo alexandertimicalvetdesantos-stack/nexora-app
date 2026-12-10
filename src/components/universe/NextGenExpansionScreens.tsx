@@ -1780,7 +1780,7 @@ Reply ONLY with valid JSON array: [{"q":"question","opts":["a","b","c","d"],"ans
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
             <h3 className="font-display font-bold text-base">Interactive Learning Challenge (45s Sprint)</h3>
-            <p className="text-xs text-zinc-500">Test your speed and accuracy with Gemini-generated timed quizzes.</p>
+            <p className="text-xs text-zinc-500">Test your speed and accuracy with ChatGPT-generated timed quizzes.</p>
           </div>
           {quizItems.length > 0 && (
             <span className={`font-mono text-xs font-bold ${secondsLeft <= 10 && !quizSubmitted ? 'text-red-500' : 'text-purple-600 dark:text-purple-400'}`}>

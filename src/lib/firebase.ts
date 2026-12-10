@@ -335,11 +335,32 @@ export function formatLastSeen(ms?: number): string {
   return `${diffDays}d ago active`;
 }
 
+export function normalizeMediaUrl(url?: string): string {
+  if (!url) return '';
+  const trimmed = url.trim();
+  if (trimmed === '/src/assets/images/nexora_app_icon_1796646371238.jpg') {
+    return '/nexora-logo.jpg';
+  }
+  if (trimmed === '/src/assets/images/nexora_splash_backdrop_1796646372248.jpg') {
+    return '/nexora-splash.jpg';
+  }
+  return trimmed;
+}
+
 export function isSafeUrl(url?: string): boolean {
   if (!url) return false;
-  if (url.startsWith('/uploads/') || url.startsWith('/src/assets/')) return true;
+  const normalized = normalizeMediaUrl(url);
+  if (
+    normalized.startsWith('/uploads/') ||
+    normalized.startsWith('/nexora-logo.jpg') ||
+    normalized.startsWith('/nexora-splash.jpg') ||
+    normalized.startsWith('/assets/') ||
+    normalized.startsWith('/src/assets/')
+  ) {
+    return true;
+  }
   try {
-    const parsed = new URL(url);
+    const parsed = new URL(normalized);
     return parsed.protocol === 'https:' || parsed.protocol === 'http:';
   } catch {
     return false;
@@ -349,7 +370,11 @@ export function isSafeUrl(url?: string): boolean {
 export async function uploadChatMediaFile(
   rawFile: File,
   conversationId: string,
-  fallbackUploader: (files: File[]) => Promise<Array<{ url: string; mimeType: string; size: number; originalName: string }>>
+  fallbackUploader: (
+    files: File[],
+    onProgress?: (pct: number) => void
+  ) => Promise<Array<{ url: string; mimeType: string; size: number; originalName: string }>>,
+  onProgress?: (pct: number) => void
 ): Promise<{
   url: string;
   mimeType: string;
@@ -357,40 +382,54 @@ export async function uploadChatMediaFile(
   originalName: string;
   storageBackend: 'firebase_storage' | 'server_uploads';
 }> {
+  onProgress?.(5);
   const file = rawFile.type.startsWith('image/') ? await compressImageFile(rawFile, 1600, 0.84) : rawFile;
-  const uid = auth.currentUser?.uid;
-  if (uid && storage) {
-    const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 80) || 'media';
-    const path = `chat_media/${conversationId}/${uid}/${Date.now()}_${safeName}`;
-    try {
-      const ref = storageRef(storage, path);
-      const snap = await Promise.race([
-        uploadBytes(ref, file, { contentType: file.type || 'application/octet-stream' }),
-        new Promise<never>((_, reject) =>
-          window.setTimeout(() => reject(new Error('Firebase Storage upload timed out')), 7000)
-        ),
-      ]);
-      const url = await getDownloadURL(snap.ref);
+  onProgress?.(15);
+
+  // Fast direct upload via authenticated NEXORA upload endpoint with real XHR progress;
+  // falls back to Firebase Storage if server upload endpoint is unavailable.
+  try {
+    const uploaded = await fallbackUploader([file], (pct) => {
+      onProgress?.(Math.min(99, Math.max(15, Math.round(15 + pct * 0.84))));
+    });
+    const first = uploaded[0];
+    if (first?.url) {
+      onProgress?.(100);
       return {
-        url,
-        mimeType: file.type || 'application/octet-stream',
-        size: file.size,
-        originalName: rawFile.name.slice(0, 160),
-        storageBackend: 'firebase_storage',
+        ...first,
+        storageBackend: 'server_uploads',
       };
-    } catch {
-      // Fallback to authenticated NEXORA server storage when Storage bucket/rules are not yet deployed
     }
+  } catch (serverErr) {
+    const uid = auth.currentUser?.uid;
+    if (uid && storage) {
+      const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 80) || 'media';
+      const path = `chat_media/${conversationId}/${uid}/${Date.now()}_${safeName}`;
+      try {
+        const ref = storageRef(storage, path);
+        const snap = await Promise.race([
+          uploadBytes(ref, file, { contentType: file.type || 'application/octet-stream' }),
+          new Promise<never>((_, reject) =>
+            window.setTimeout(() => reject(new Error('Firebase Storage upload timed out')), 7000)
+          ),
+        ]);
+        const url = await getDownloadURL(snap.ref);
+        onProgress?.(100);
+        return {
+          url,
+          mimeType: file.type || 'application/octet-stream',
+          size: file.size,
+          originalName: rawFile.name.slice(0, 160),
+          storageBackend: 'firebase_storage',
+        };
+      } catch {
+        throw serverErr;
+      }
+    }
+    throw serverErr;
   }
-  const uploaded = await fallbackUploader([file]);
-  const first = uploaded[0];
-  if (!first) {
-    throw new Error('Media upload failed.');
-  }
-  return {
-    ...first,
-    storageBackend: 'server_uploads',
-  };
+
+  throw new Error('Media upload failed.');
 }
 
 export async function registerWebPushNotifications(): Promise<{

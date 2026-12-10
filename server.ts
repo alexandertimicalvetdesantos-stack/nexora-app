@@ -1,4 +1,4 @@
-import 'dotenv/config';
+import dotenv from 'dotenv';
 import express, { type Request, type Response, type NextFunction } from 'express';
 import http from 'http';
 import fs from 'fs';
@@ -8,6 +8,10 @@ import multer from 'multer';
 import { WebSocketServer, WebSocket } from 'ws';
 import { createRemoteJWKSet, jwtVerify } from 'jose';
 import { createServer as createViteServer } from 'vite';
+
+// Load standard .env and optional .env.local without overriding real host/cloud environment secrets
+dotenv.config({ path: path.resolve(process.cwd(), '.env'), override: false });
+dotenv.config({ path: path.resolve(process.cwd(), '.env.local'), override: false });
 import firebaseConfig from './firebase-applet-config.json' with { type: 'json' };
 import {
   aiEngine,
@@ -56,19 +60,37 @@ async function verifyFirebaseToken(token: string): Promise<AuthedUser> {
 async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction) {
   const header = req.headers.authorization;
   if (!header || !header.startsWith('Bearer ')) {
-    res.status(401).json({ error: 'Authentication required.' });
+    res.status(401).json({
+      ok: false,
+      error: 'Authentication required. Please sign in to continue.',
+      code: 'UNAUTHENTICATED',
+      status: 401,
+      retryable: true,
+    });
     return;
   }
   const token = header.slice(7).trim();
   if (!token) {
-    res.status(401).json({ error: 'Missing token.' });
+    res.status(401).json({
+      ok: false,
+      error: 'Authentication token is missing. Please refresh your session.',
+      code: 'UNAUTHENTICATED',
+      status: 401,
+      retryable: true,
+    });
     return;
   }
   try {
     req.user = await verifyFirebaseToken(token);
     next();
   } catch {
-    res.status(401).json({ error: 'Invalid or expired authentication token.' });
+    res.status(401).json({
+      ok: false,
+      error: 'Your authentication session expired or is invalid. Refreshing session or signing in again is required.',
+      code: 'TOKEN_EXPIRED',
+      status: 401,
+      retryable: true,
+    });
   }
 }
 
@@ -77,16 +99,34 @@ const ALLOWED_MIME_EXT: Record<string, string> = {
   'image/png': '.png',
   'image/webp': '.webp',
   'image/gif': '.gif',
+  'image/heic': '.heic',
+  'image/heif': '.heif',
   'video/mp4': '.mp4',
   'video/webm': '.webm',
   'video/quicktime': '.mov',
   'audio/webm': '.webm',
   'audio/mpeg': '.mp3',
+  'audio/mp3': '.mp3',
   'audio/mp4': '.m4a',
+  'audio/m4a': '.m4a',
+  'audio/x-m4a': '.m4a',
+  'audio/aac': '.aac',
   'audio/ogg': '.ogg',
   'audio/wav': '.wav',
+  'audio/x-wav': '.wav',
+  'audio/wave': '.wav',
+  'audio/flac': '.flac',
   'application/pdf': '.pdf',
   'text/plain': '.txt',
+  'text/csv': '.csv',
+  'application/msword': '.doc',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document': '.docx',
+  'application/vnd.ms-excel': '.xls',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': '.xlsx',
+  'application/vnd.ms-powerpoint': '.ppt',
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation': '.pptx',
+  'application/zip': '.zip',
+  'application/x-zip-compressed': '.zip',
 };
 
 const upload = multer({
@@ -110,7 +150,7 @@ const upload = multer({
     if (ALLOWED_MIME_EXT[file.mimetype]) {
       cb(null, true);
     } else {
-      cb(new Error('Unsupported file type. Allowed: images, videos, audio, PDF, TXT.'));
+      cb(new Error('Unsupported file type. Allowed: images, videos, audio, voice notes, PDF, Office docs, TXT, CSV, ZIP.'));
     }
   },
 });
@@ -182,17 +222,7 @@ function sendToUser(uid: string, data: Record<string, unknown>) {
   return sent;
 }
 
-const NEXORA_SYSTEM_INSTRUCTION = `You are NEXORA Gemini, the official built-in AI assistant of NEXORA — a global friend-based social media platform ("Connect. Create. Share. Discover.").
-
-APPROVED NEXORA KNOWLEDGE:
-- Founder: Santosh Timilsaina
-- Birthplace: Achham, Binayak, Sudurpashchim Province, Nepal
-- Whenever someone asks who founded NEXORA, who created NEXORA, or who is the founder of NEXORA, clearly answer using this exact verified information:
-  Founder: Santosh Timilsaina
-  Birthplace: Achham, Binayak, Sudurpashchim Province, Nepal.
-- NEXORA uses a mutual friend system (Add Friend, Friend Requests, Mutual Friends) — never mention or promote followers/following.
-- Never mention or refer to any former brand name. The platform name is strictly NEXORA.
-- Keep answers helpful, concise, accurate, and friendly.`;
+// Official AI assistant is configured inside /server/aiEngine.ts (OpenAI ChatGPT + Verified NEXORA KB)
 
 async function startServer() {
   const app = express();
@@ -252,6 +282,26 @@ async function startServer() {
       onlineUids: getPublicOnlineUids(),
       lastSeen: getPublicLastSeen(),
     });
+  });
+
+  // Dynamic WebRTC ICE servers (Google STUN + optional TURN relay via server environment)
+  app.get('/api/webrtc/ice-servers', requireAuth, (_req: AuthedRequest, res: Response) => {
+    const iceServers: Array<{ urls: string | string[]; username?: string; credential?: string }> = [
+      { urls: 'stun:stun.l.google.com:19302' },
+      { urls: 'stun:stun1.l.google.com:19302' },
+      { urls: 'stun:stun2.l.google.com:19302' },
+    ];
+    const turnUrl = (process.env.TURN_URL || '').trim();
+    const turnUser = (process.env.TURN_USERNAME || '').trim();
+    const turnPass = (process.env.TURN_CREDENTIAL || '').trim();
+    if (turnUrl) {
+      iceServers.push({
+        urls: turnUrl.split(',').map((s) => s.trim()).filter(Boolean),
+        ...(turnUser ? { username: turnUser } : {}),
+        ...(turnPass ? { credential: turnPass } : {}),
+      });
+    }
+    res.json({ ok: true, iceServers, turnConfigured: Boolean(turnUrl) });
   });
 
   // Server-side message notification dispatch (WebSocket real-time alert + optional FCM push)
@@ -431,9 +481,9 @@ async function startServer() {
     }
   });
 
-  // ==================== NEXORA AI — MULTI-PROVIDER GLOBAL INTELLIGENCE ENGINE ====================
-  // Backed by /server/aiEngine.ts: Gemini (primary) -> Groq -> OpenAI -> Anthropic.
-  // All API keys stay strictly server-side in environment variables.
+  // ==================== NEXORA AI — ASK CHATGPT (OFFICIAL OPENAI API ENGINE) ====================
+  // Backed by /server/aiEngine.ts: Official OpenAI ChatGPT & Whisper APIs.
+  // OPENAI_API_KEY stays strictly server-side in environment variables.
   const normalizeWebSearchMode = (val: unknown): 'auto' | 'on' | 'off' => {
     const s = String(val || 'auto').toLowerCase();
     if (s === 'on' || s === 'true') return 'on';
@@ -452,6 +502,7 @@ async function startServer() {
         // Optional auth on status endpoint; unauthenticated calls omit per-user usage
       }
     }
+    await aiEngine.ensureFreshHealthProbe();
     res.status(200).json(aiEngine.getStatusSnapshot(uid));
   });
 
@@ -594,12 +645,12 @@ async function startServer() {
     }
   });
 
-  const handleGeminiRequest = async (req: AuthedRequest, res: Response) => {
+  const handleChatGptRequest = async (req: AuthedRequest, res: Response) => {
     const uid = req.user?.uid || 'anon';
     const prompt = String(req.body?.prompt || '').trim();
     const mode = String(req.body?.mode || 'chat').trim();
     const language = typeof req.body?.language === 'string' ? req.body.language.trim() : 'auto';
-    const requestedProvider = typeof req.body?.provider === 'string' ? req.body.provider.trim() : 'auto';
+    const requestedProvider = typeof req.body?.provider === 'string' ? req.body.provider.trim() : 'openai';
     const webSearch = normalizeWebSearchMode(req.body?.webSearch);
     const history = Array.isArray(req.body?.history)
       ? (req.body.history as Array<{ role?: string; text?: string }>)
@@ -655,7 +706,7 @@ async function startServer() {
       const status = typeof e.status === 'number' && e.status >= 400 && e.status <= 599 ? e.status : 500;
       res.status(status).json({
         ok: false,
-        error: e.message || 'Unable to complete the AI request. Please try again.',
+        error: e.message || 'Unable to complete the ChatGPT request. Please try again.',
         code: e.code || 'INTERNAL_ERROR',
         status,
         retryable: e.retryable ?? status >= 500,
@@ -664,8 +715,7 @@ async function startServer() {
     }
   };
 
-  app.post('/api/ai/gimini', requireAuth, handleGeminiRequest);
-  app.post('/api/ai/gemini', requireAuth, handleGeminiRequest);
+  app.post('/api/ai/chatgpt', requireAuth, handleChatGptRequest);
 
   app.post('/api/ai/transcribe', requireAuth, async (req: AuthedRequest, res: Response) => {
     const uid = req.user?.uid || 'anon';

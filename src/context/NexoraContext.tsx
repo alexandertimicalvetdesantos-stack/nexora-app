@@ -40,11 +40,13 @@ import {
   directConversationId,
   formatFirestoreError,
   handleFirestoreError,
+  isSafeUrl,
   subscribeFirestoreErrors,
   registerWebPushNotifications,
   subscribeForegroundFcmMessages,
   OperationType,
 } from '../lib/firebase';
+import { fetchWebRtcIceServers } from '../lib/api';
 import { playNexoraSound } from '../lib/soundEffects';
 import {
   ADMIN_EMAIL,
@@ -93,6 +95,7 @@ interface NexoraContextValue {
   myPrivate: UserPrivate | null;
   profilesMap: Record<string, Profile>;
   profilesList: Profile[];
+  ensureProfilesLoaded: (uids: string[]) => Promise<void>;
   friendships: FriendshipDoc[];
   friendRequests: FriendRequestDoc[];
   blocks: BlockDoc[];
@@ -176,7 +179,7 @@ interface NexoraContextValue {
 
 const NexoraContext = createContext<NexoraContextValue | null>(null);
 
-const ICE_SERVERS: RTCIceServer[] = [
+const DEFAULT_ICE_SERVERS: RTCIceServer[] = [
   { urls: 'stun:stun.l.google.com:19302' },
   { urls: 'stun:stun1.l.google.com:19302' },
 ];
@@ -205,6 +208,8 @@ export function NexoraProvider({ children }: { children: React.ReactNode }) {
   const [firestoreEpoch, setFirestoreEpoch] = useState(0);
   const [myPrivate, setMyPrivate] = useState<UserPrivate | null>(null);
   const [profilesList, setProfilesList] = useState<Profile[]>([]);
+  const [peerProfiles, setPeerProfiles] = useState<Record<string, Profile>>({});
+  const fetchedPeerUidsRef = useRef<Set<string>>(new Set());
   const [friendships, setFriendships] = useState<FriendshipDoc[]>([]);
   const [sentRequests, setSentRequests] = useState<FriendRequestDoc[]>([]);
   const [receivedRequests, setReceivedRequests] = useState<FriendRequestDoc[]>([]);
@@ -243,6 +248,8 @@ export function NexoraProvider({ children }: { children: React.ReactNode }) {
   // WebSocket & WebRTC refs
   const wsRef = useRef<WebSocket | null>(null);
   const reconnectTimerRef = useRef<number | null>(null);
+  const iceServersRef = useRef<RTCIceServer[]>(DEFAULT_ICE_SERVERS);
+  const ringTimeoutRef = useRef<number | null>(null);
   const pcRef = useRef<RTCPeerConnection | null>(null);
   const localStreamRef = useRef<MediaStream | null>(null);
   const remoteStreamRef = useRef<MediaStream | null>(null);
@@ -349,6 +356,7 @@ export function NexoraProvider({ children }: { children: React.ReactNode }) {
           visibility: p.visibility || (p.isPrivate ? 'friends' : 'public'),
           friendsListPrivacy: p.friendsListPrivacy || 'public',
           activityVisibility: p.activityVisibility || 'friends',
+          messagePrivacy: p.messagePrivacy || 'everyone',
           pinnedPostId: p.pinnedPostId || '',
           featuredPostIds: Array.isArray(p.featuredPostIds) ? p.featuredPostIds : [],
           highlights: Array.isArray(p.highlights) ? p.highlights : [],
@@ -452,6 +460,7 @@ export function NexoraProvider({ children }: { children: React.ReactNode }) {
               visibility: rawExisting.visibility,
               friendsListPrivacy: rawExisting.friendsListPrivacy,
               activityVisibility: rawExisting.activityVisibility,
+              messagePrivacy: rawExisting.messagePrivacy === 'friends' ? 'friends' : 'everyone',
               pinnedPostId: rawExisting.pinnedPostId ? String(rawExisting.pinnedPostId) : '',
               featuredPostIds: Array.isArray(rawExisting.featuredPostIds) ? rawExisting.featuredPostIds : [],
               highlights: Array.isArray(rawExisting.highlights) ? rawExisting.highlights : [],
@@ -504,7 +513,7 @@ export function NexoraProvider({ children }: { children: React.ReactNode }) {
               bio: '',
               location: '',
               website: '',
-              photoURL: (fbUser.photoURL || '').slice(0, 500),
+              photoURL: fbUser.photoURL || '',
               coverURL: '',
               isPrivate: false,
               isVerified: false,
@@ -512,6 +521,7 @@ export function NexoraProvider({ children }: { children: React.ReactNode }) {
               visibility: 'public',
               friendsListPrivacy: 'public',
               activityVisibility: 'friends',
+              messagePrivacy: 'everyone',
               friendsCount: 0,
               hideActivityStatus: false,
             };
@@ -647,7 +657,7 @@ export function NexoraProvider({ children }: { children: React.ReactNode }) {
             bio: ownProfile?.bio || '',
             location: ownProfile?.location || '',
             website: ownProfile?.website || '',
-            photoURL: ownProfile?.photoURL || (cur.photoURL || '').slice(0, 500),
+            photoURL: ownProfile?.photoURL || cur.photoURL || '',
             coverURL: ownProfile?.coverURL || '',
             isPrivate: ownProfile?.isPrivate ?? false,
             isVerified: ownProfile?.isVerified ?? false,
@@ -655,6 +665,7 @@ export function NexoraProvider({ children }: { children: React.ReactNode }) {
             visibility: ownProfile?.visibility || 'public',
             friendsListPrivacy: ownProfile?.friendsListPrivacy || 'public',
             activityVisibility: ownProfile?.activityVisibility || 'friends',
+            messagePrivacy: ownProfile?.messagePrivacy || 'everyone',
             friendsCount: ownProfile?.friendsCount ?? 0,
             hideActivityStatus: ownProfile?.hideActivityStatus ?? false,
             ...patch,
@@ -676,6 +687,26 @@ export function NexoraProvider({ children }: { children: React.ReactNode }) {
         }
       }
 
+      if (typeof cleanPatch.photoURL === 'string' || typeof cleanPatch.displayName === 'string') {
+        const authPatch: { displayName?: string; photoURL?: string } = {};
+        if (typeof cleanPatch.displayName === 'string' && cleanPatch.displayName.trim()) {
+          authPatch.displayName = cleanPatch.displayName.trim().slice(0, 80);
+        }
+        if (typeof cleanPatch.photoURL === 'string') {
+          const rawPhoto = cleanPatch.photoURL.trim();
+          if (rawPhoto === '') {
+            authPatch.photoURL = '';
+          } else if (rawPhoto.startsWith('/')) {
+            authPatch.photoURL = `${window.location.origin}${rawPhoto}`;
+          } else if (isSafeUrl(rawPhoto) && rawPhoto.length <= 1800) {
+            authPatch.photoURL = rawPhoto;
+          }
+        }
+        if (Object.keys(authPatch).length > 0) {
+          updateProfile(cur, authPatch).catch(() => {});
+        }
+      }
+
       const nextProfile: Profile = {
         uid: cur.uid,
         username: fallbackUsername,
@@ -688,7 +719,7 @@ export function NexoraProvider({ children }: { children: React.ReactNode }) {
         location: ownProfile?.location || '',
         website: ownProfile?.website || '',
         socialLinks: ownProfile?.socialLinks,
-        photoURL: ownProfile?.photoURL || (cur.photoURL || '').slice(0, 500),
+        photoURL: ownProfile?.photoURL || cur.photoURL || '',
         coverURL: ownProfile?.coverURL || '',
         isPrivate: ownProfile?.isPrivate ?? false,
         isVerified: ownProfile?.isVerified ?? false,
@@ -696,6 +727,7 @@ export function NexoraProvider({ children }: { children: React.ReactNode }) {
         visibility: ownProfile?.visibility || 'public',
         friendsListPrivacy: ownProfile?.friendsListPrivacy || 'public',
         activityVisibility: ownProfile?.activityVisibility || 'friends',
+        messagePrivacy: ownProfile?.messagePrivacy || 'everyone',
         pinnedPostId: ownProfile?.pinnedPostId || '',
         featuredPostIds: ownProfile?.featuredPostIds || [],
         highlights: ownProfile?.highlights || [],
@@ -751,6 +783,8 @@ export function NexoraProvider({ children }: { children: React.ReactNode }) {
         setFirestorePermissionError(null);
         setMyPrivate(null);
         setProfilesList([]);
+        setPeerProfiles({});
+        fetchedPeerUidsRef.current.clear();
         setFriendships([]);
         setSentRequests([]);
         setReceivedRequests([]);
@@ -1019,14 +1053,60 @@ export function NexoraProvider({ children }: { children: React.ReactNode }) {
   }, [uid]);
 
   const profilesMap = useMemo(() => {
-    const map: Record<string, Profile> = {};
+    const map: Record<string, Profile> = { ...peerProfiles };
     for (const p of profilesList) map[p.uid] = p;
     if (ownProfile) map[ownProfile.uid] = ownProfile;
     return map;
-  }, [profilesList, ownProfile]);
+  }, [peerProfiles, profilesList, ownProfile]);
 
   const profilesMapRef = useRef(profilesMap);
   profilesMapRef.current = profilesMap;
+
+  const ensureProfilesLoaded = useCallback(async (uids: string[]) => {
+    const missing = Array.from(new Set(uids)).filter(
+      (id) => Boolean(id) && !profilesMapRef.current[id] && !fetchedPeerUidsRef.current.has(id)
+    );
+    if (missing.length === 0) return;
+    missing.forEach((id) => fetchedPeerUidsRef.current.add(id));
+    const loaded: Record<string, Profile> = {};
+    await Promise.all(
+      missing.slice(0, 30).map(async (targetUid) => {
+        try {
+          const snap = await getDoc(doc(db, 'profiles', targetUid));
+          if (snap.exists()) {
+            loaded[targetUid] = snap.data() as Profile;
+          }
+        } catch {
+          // non-fatal individual lookup
+        }
+      })
+    );
+    if (Object.keys(loaded).length > 0) {
+      setPeerProfiles((prev) => ({ ...prev, ...loaded }));
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!uid) return;
+    const candidateUids = new Set<string>();
+    for (const c of conversations) {
+      for (const m of c.members || []) {
+        if (m !== uid) candidateUids.add(m);
+      }
+    }
+    for (const f of friendships) {
+      if (f.uid1 !== uid) candidateUids.add(f.uid1);
+      if (f.uid2 !== uid) candidateUids.add(f.uid2);
+    }
+    for (const r of sentRequests) candidateUids.add(r.toUid);
+    for (const r of receivedRequests) candidateUids.add(r.fromUid);
+    for (const n of notifications) {
+      if (n.actorUid && n.actorUid !== uid) candidateUids.add(n.actorUid);
+    }
+    if (candidateUids.size > 0) {
+      void ensureProfilesLoaded(Array.from(candidateUids));
+    }
+  }, [uid, conversations, friendships, sentRequests, receivedRequests, notifications, ensureProfilesLoaded]);
 
   const myProfile = uid ? ownProfile || profilesMap[uid] || null : null;
 
@@ -1065,6 +1145,10 @@ export function NexoraProvider({ children }: { children: React.ReactNode }) {
 
   // WebRTC cleanup helper
   const cleanupCallMedia = useCallback(() => {
+    if (ringTimeoutRef.current) {
+      window.clearTimeout(ringTimeoutRef.current);
+      ringTimeoutRef.current = null;
+    }
     if (pcRef.current) {
       pcRef.current.onicecandidate = null;
       pcRef.current.ontrack = null;
@@ -1086,6 +1170,22 @@ export function NexoraProvider({ children }: { children: React.ReactNode }) {
     setRemoteStream(null);
   }, []);
 
+  // Load dynamic ICE / TURN servers once signed in
+  useEffect(() => {
+    if (!authReady || !user) return;
+    let active = true;
+    fetchWebRtcIceServers()
+      .then((res) => {
+        if (active && Array.isArray(res.iceServers) && res.iceServers.length > 0) {
+          iceServersRef.current = res.iceServers;
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [authReady, user]);
+
   // Call duration timer ONLY increments when actual WebRTC connection is established
   useEffect(() => {
     if (!activeCall || activeCall.phase !== 'connected') return;
@@ -1094,6 +1194,28 @@ export function NexoraProvider({ children }: { children: React.ReactNode }) {
     }, 1000);
     return () => window.clearInterval(t);
   }, [activeCall?.phase]);
+
+  // Resilient Firestore call status watcher (handles dropped WS packets)
+  useEffect(() => {
+    const callId = activeCall?.callId;
+    if (!callId) return;
+    const unsub = onSnapshot(
+      doc(db, 'calls', callId),
+      (snap) => {
+        if (!snap.exists()) return;
+        const data = snap.data() as { status?: string };
+        if (
+          (data.status === 'ended' || data.status === 'declined' || data.status === 'missed') &&
+          activeCallRef.current?.callId === callId
+        ) {
+          cleanupCallMedia();
+          setActiveCall(null);
+        }
+      },
+      () => {}
+    );
+    return unsub;
+  }, [activeCall?.callId, cleanupCallMedia]);
 
   const sendWs = useCallback((payload: Record<string, unknown>) => {
     const ws = wsRef.current;
@@ -1106,7 +1228,7 @@ export function NexoraProvider({ children }: { children: React.ReactNode }) {
 
   const createPeerConnection = useCallback(
     (callId: string, peerUid: string) => {
-      const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
+      const pc = new RTCPeerConnection({ iceServers: iceServersRef.current });
       const remote = new MediaStream();
       remoteStreamRef.current = remote;
       setRemoteStream(remote);
@@ -1246,11 +1368,24 @@ export function NexoraProvider({ children }: { children: React.ReactNode }) {
 
             if (type === 'call:unavailable') {
               const callId = String(msg.callId || '');
-              if (activeCallRef.current?.callId === callId) {
+              const current = activeCallRef.current;
+              if (current?.callId === callId) {
                 updateDoc(doc(db, 'calls', callId), {
                   status: 'missed',
                   updatedAt: serverTimestamp(),
                 }).catch(() => {});
+                if (user?.uid && current.peerUid && current.peerUid !== user.uid) {
+                  addDoc(collection(db, 'notifications'), {
+                    recipientUid: current.peerUid,
+                    actorUid: user.uid,
+                    kind: 'missed_call',
+                    title: `Missed ${current.mode} call`,
+                    body: `You missed a ${current.mode} call from ${myProfile?.displayName || 'a NEXORA member'}.`,
+                    targetId: callId.slice(0, 128),
+                    isRead: false,
+                    createdAt: serverTimestamp(),
+                  }).catch(() => {});
+                }
                 cleanupCallMedia();
                 setActiveCall(null);
                 showToast('Friend is currently offline (missed call logged).', 'info');
@@ -1261,6 +1396,10 @@ export function NexoraProvider({ children }: { children: React.ReactNode }) {
             if (type === 'call:accept') {
               const current = activeCallRef.current;
               if (!current || current.callId !== String(msg.callId || '')) return;
+              if (ringTimeoutRef.current) {
+                window.clearTimeout(ringTimeoutRef.current);
+                ringTimeoutRef.current = null;
+              }
               setActiveCall((prev) => (prev ? { ...prev, phase: 'connecting' } : null));
               const pc = pcRef.current;
               if (pc) {
@@ -1418,7 +1557,12 @@ export function NexoraProvider({ children }: { children: React.ReactNode }) {
         showToast('You are already in a call.', 'info');
         return;
       }
-      const peer = profilesMap[peerUid];
+      if (blocks.some((b) => b.blockedUid === peerUid && b.kind === 'block')) {
+        showToast('Unblock this user before calling.', 'info');
+        return;
+      }
+      await ensureProfilesLoaded([peerUid]);
+      const peer = profilesMapRef.current[peerUid];
       try {
         const stream = await navigator.mediaDevices.getUserMedia({
           audio: true,
@@ -1466,6 +1610,32 @@ export function NexoraProvider({ children }: { children: React.ReactNode }) {
           callerName: myProfile?.displayName || user.displayName || 'NEXORA Member',
           callerPhoto: myProfile?.photoURL || user.photoURL || '',
         });
+
+        if (ringTimeoutRef.current) window.clearTimeout(ringTimeoutRef.current);
+        ringTimeoutRef.current = window.setTimeout(() => {
+          const curCall = activeCallRef.current;
+          if (!curCall || curCall.callId !== callRef.id || curCall.phase !== 'ringing') return;
+          sendWs({ type: 'call:end', callId: callRef.id, toUid: peerUid });
+          updateDoc(doc(db, 'calls', callRef.id), {
+            status: 'missed',
+            durationSeconds: 0,
+            mode,
+            updatedAt: serverTimestamp(),
+          }).catch(() => {});
+          addDoc(collection(db, 'notifications'), {
+            recipientUid: peerUid,
+            actorUid: uid,
+            kind: 'missed_call',
+            title: `Missed ${mode} call`,
+            body: `You missed a ${mode} call from ${myProfile?.displayName || 'a NEXORA member'}.`,
+            targetId: callRef.id.slice(0, 128),
+            isRead: false,
+            createdAt: serverTimestamp(),
+          }).catch(() => {});
+          cleanupCallMedia();
+          setActiveCall(null);
+          showToast('No answer (missed call logged).', 'info');
+        }, 35000);
       } catch (err) {
         cleanupCallMedia();
         showToast(
@@ -1474,12 +1644,16 @@ export function NexoraProvider({ children }: { children: React.ReactNode }) {
         );
       }
     },
-    [cleanupCallMedia, createPeerConnection, myProfile, profilesMap, sendWs, showToast, uid, user]
+    [blocks, cleanupCallMedia, createPeerConnection, ensureProfilesLoaded, myProfile, sendWs, showToast, uid, user]
   );
 
   const acceptCall = useCallback(async () => {
     const current = activeCallRef.current;
     if (!current || !uid) return;
+    if (ringTimeoutRef.current) {
+      window.clearTimeout(ringTimeoutRef.current);
+      ringTimeoutRef.current = null;
+    }
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: true,
@@ -1493,14 +1667,24 @@ export function NexoraProvider({ children }: { children: React.ReactNode }) {
       sendWs({ type: 'call:accept', callId: current.callId, toUid: current.peerUid });
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Unable to access microphone/camera.', 'error');
-      await endCall('declined');
+      const cur = activeCallRef.current;
+      if (cur) {
+        sendWs({ type: 'call:decline', callId: cur.callId, toUid: cur.peerUid });
+        updateDoc(doc(db, 'calls', cur.callId), { status: 'declined', updatedAt: serverTimestamp() }).catch(() => {});
+        cleanupCallMedia();
+        setActiveCall(null);
+      }
     }
-  }, [createPeerConnection, sendWs, showToast, uid]);
+  }, [cleanupCallMedia, createPeerConnection, sendWs, showToast, uid]);
 
   const endCall = useCallback(
     async (reason: 'ended' | 'missed' | 'declined' = 'ended') => {
       const current = activeCallRef.current;
       if (!current) return;
+      if (ringTimeoutRef.current) {
+        window.clearTimeout(ringTimeoutRef.current);
+        ringTimeoutRef.current = null;
+      }
       sendWs({
         type: reason === 'declined' ? 'call:decline' : 'call:end',
         callId: current.callId,
@@ -1514,10 +1698,28 @@ export function NexoraProvider({ children }: { children: React.ReactNode }) {
         mode: current.mode,
         updatedAt: serverTimestamp(),
       }).catch(() => {});
+      if (
+        finalStatus === 'missed' &&
+        current.direction === 'outgoing' &&
+        uid &&
+        current.peerUid &&
+        current.peerUid !== uid
+      ) {
+        addDoc(collection(db, 'notifications'), {
+          recipientUid: current.peerUid,
+          actorUid: uid,
+          kind: 'missed_call',
+          title: `Missed ${current.mode} call`,
+          body: `You missed a ${current.mode} call from ${myProfile?.displayName || 'a NEXORA member'}.`,
+          targetId: current.callId.slice(0, 128),
+          isRead: false,
+          createdAt: serverTimestamp(),
+        }).catch(() => {});
+      }
       cleanupCallMedia();
       setActiveCall(null);
     },
-    [cleanupCallMedia, sendWs]
+    [cleanupCallMedia, myProfile?.displayName, sendWs, uid]
   );
 
   const declineCall = useCallback(async () => {
@@ -1957,13 +2159,53 @@ export function NexoraProvider({ children }: { children: React.ReactNode }) {
 
   const sendFriendRequest = useCallback(
     async (targetUid: string) => {
-      if (!uid || targetUid === uid) return;
+      if (!uid) return;
+      if (targetUid === uid) {
+        showToast('You cannot send a friend request to yourself.', 'info');
+        return;
+      }
       const current = getFriendshipStatus(targetUid);
-      if (current !== 'NONE') return;
+      if (current === 'BLOCKED') {
+        showToast('Unblock this user first to connect.', 'info');
+        return;
+      }
+      if (current === 'FRIENDS') {
+        showToast('You are already friends.', 'info');
+        return;
+      }
+      if (current === 'REQUEST_SENT') {
+        showToast('Friend request already sent.', 'info');
+        return;
+      }
+      if (current === 'REQUEST_RECEIVED') {
+        showToast('This member already sent you a friend request — tap Accept Request.', 'info');
+        return;
+      }
+
       const reqId = `${uid}__${targetUid}`;
-      const existingReq = friendRequests.find((r) => r.id === reqId);
+      const reverseReqId = `${targetUid}__${uid}`;
+      const [fid] = friendshipDocId(uid, targetUid);
       try {
-        if (existingReq) {
+        const [fSnap, outSnap, inSnap] = await Promise.all([
+          getDoc(doc(db, 'friendships', fid)),
+          getDoc(doc(db, 'friendRequests', reqId)),
+          getDoc(doc(db, 'friendRequests', reverseReqId)),
+        ]);
+
+        if (fSnap.exists()) {
+          showToast('You are already friends.', 'info');
+          return;
+        }
+        if (inSnap.exists() && inSnap.data()?.status === 'pending') {
+          showToast('This member already sent you a friend request — tap Accept Request.', 'info');
+          return;
+        }
+        if (outSnap.exists() && outSnap.data()?.status === 'pending') {
+          showToast('Friend request already sent.', 'info');
+          return;
+        }
+
+        if (outSnap.exists()) {
           await updateDoc(doc(db, 'friendRequests', reqId), {
             status: 'pending',
             updatedAt: serverTimestamp(),
@@ -1989,12 +2231,12 @@ export function NexoraProvider({ children }: { children: React.ReactNode }) {
         handleFirestoreError(err, OperationType.WRITE, `friendRequests/${reqId}`);
       }
     },
-    [createNotification, friendRequests, getFriendshipStatus, myProfile?.displayName, showToast, uid]
+    [createNotification, getFriendshipStatus, myProfile?.displayName, showToast, uid]
   );
 
   const cancelFriendRequest = useCallback(
     async (targetUid: string) => {
-      if (!uid) return;
+      if (!uid || targetUid === uid) return;
       const reqId = `${uid}__${targetUid}`;
       try {
         await updateDoc(doc(db, 'friendRequests', reqId), {
@@ -2015,25 +2257,36 @@ export function NexoraProvider({ children }: { children: React.ReactNode }) {
       const reqId = `${fromUid}__${uid}`;
       const [fid, uid1, uid2] = friendshipDocId(uid, fromUid);
       try {
+        const [reqSnap, fSnap] = await Promise.all([
+          getDoc(doc(db, 'friendRequests', reqId)),
+          getDoc(doc(db, 'friendships', fid)),
+        ]);
+        if (!reqSnap.exists() || reqSnap.data()?.status !== 'pending') {
+          showToast('This friend request is no longer pending.', 'info');
+          return;
+        }
+
         const batch = writeBatch(db);
         batch.update(doc(db, 'friendRequests', reqId), {
           status: 'accepted',
           updatedAt: serverTimestamp(),
         });
-        batch.set(doc(db, 'friendships', fid), {
-          uid1,
-          uid2,
-          members: [uid1, uid2],
-          createdAt: serverTimestamp(),
-        });
-        batch.update(doc(db, 'profiles', uid), {
-          friendsCount: increment(1),
-          updatedAt: serverTimestamp(),
-        });
-        batch.update(doc(db, 'profiles', fromUid), {
-          friendsCount: increment(1),
-          updatedAt: serverTimestamp(),
-        });
+        if (!fSnap.exists()) {
+          batch.set(doc(db, 'friendships', fid), {
+            uid1,
+            uid2,
+            members: [uid1, uid2],
+            createdAt: serverTimestamp(),
+          });
+          batch.update(doc(db, 'profiles', uid), {
+            friendsCount: increment(1),
+            updatedAt: serverTimestamp(),
+          });
+          batch.update(doc(db, 'profiles', fromUid), {
+            friendsCount: increment(1),
+            updatedAt: serverTimestamp(),
+          });
+        }
         await batch.commit();
         await createNotification(
           fromUid,
@@ -2052,7 +2305,7 @@ export function NexoraProvider({ children }: { children: React.ReactNode }) {
 
   const rejectFriendRequest = useCallback(
     async (fromUid: string) => {
-      if (!uid) return;
+      if (!uid || fromUid === uid) return;
       const reqId = `${fromUid}__${uid}`;
       try {
         await updateDoc(doc(db, 'friendRequests', reqId), {
@@ -2072,27 +2325,36 @@ export function NexoraProvider({ children }: { children: React.ReactNode }) {
       if (!uid || targetUid === uid) return;
       const [fid] = friendshipDocId(uid, targetUid);
       try {
+        const [fSnap, mySnap, targetSnap] = await Promise.all([
+          getDoc(doc(db, 'friendships', fid)),
+          getDoc(doc(db, 'profiles', uid)),
+          getDoc(doc(db, 'profiles', targetUid)),
+        ]);
+        if (!fSnap.exists()) {
+          showToast('Friendship already removed.', 'info');
+          return;
+        }
         const batch = writeBatch(db);
         batch.delete(doc(db, 'friendships', fid));
-        if ((profilesMap[uid]?.friendsCount || 0) > 0) {
+        if ((mySnap.data()?.friendsCount || 0) > 0) {
           batch.update(doc(db, 'profiles', uid), {
             friendsCount: increment(-1),
             updatedAt: serverTimestamp(),
           });
         }
-        if ((profilesMap[targetUid]?.friendsCount || 0) > 0) {
+        if ((targetSnap.data()?.friendsCount || 0) > 0) {
           batch.update(doc(db, 'profiles', targetUid), {
             friendsCount: increment(-1),
             updatedAt: serverTimestamp(),
           });
         }
         await batch.commit();
-        showToast('Removed from friends.', 'info');
+        showToast('Unfriended successfully.', 'info');
       } catch (err) {
         handleFirestoreError(err, OperationType.DELETE, `friendships/${fid}`);
       }
     },
-    [profilesMap, showToast, uid]
+    [showToast, uid]
   );
 
   const blockUser = useCallback(
@@ -2134,10 +2396,32 @@ export function NexoraProvider({ children }: { children: React.ReactNode }) {
   const openDirectConversation = useCallback(
     async (targetUid: string): Promise<string> => {
       if (!uid) throw new Error('Sign in required.');
+      if (targetUid === uid) throw new Error('You cannot start a direct chat with yourself.');
+      if (blocks.some((b) => b.blockedUid === targetUid && b.kind === 'block')) {
+        throw new Error('You blocked this user. Unblock them to send messages.');
+      }
+      try {
+        const revBlock = await getDoc(doc(db, 'blocks', `${targetUid}__${uid}`));
+        if (revBlock.exists() && revBlock.data()?.kind === 'block') {
+          throw new Error('You cannot message this user.');
+        }
+      } catch (err) {
+        if (err instanceof Error && err.message.includes('cannot message')) throw err;
+      }
+
       const convId = directConversationId(uid, targetUid);
       const ref = doc(db, 'conversations', convId);
       const snap = await getDoc(ref);
       if (!snap.exists()) {
+        await ensureProfilesLoaded([targetUid]);
+        let targetProfile = profilesMapRef.current[targetUid];
+        if (!targetProfile) {
+          const pSnap = await getDoc(doc(db, 'profiles', targetUid)).catch(() => null);
+          if (pSnap?.exists()) targetProfile = pSnap.data() as Profile;
+        }
+        if (targetProfile?.messagePrivacy === 'friends' && getFriendshipStatus(targetUid) !== 'FRIENDS') {
+          throw new Error(`${targetProfile.displayName} only accepts new messages from accepted friends.`);
+        }
         await setDoc(ref, {
           isGroup: false,
           title: '',
@@ -2153,7 +2437,7 @@ export function NexoraProvider({ children }: { children: React.ReactNode }) {
       }
       return convId;
     },
-    [uid]
+    [blocks, ensureProfilesLoaded, getFriendshipStatus, uid]
   );
 
   const toggleDarkMode = useCallback(() => setDarkMode((d) => !d), []);
@@ -2172,6 +2456,7 @@ export function NexoraProvider({ children }: { children: React.ReactNode }) {
     myPrivate,
     profilesMap,
     profilesList,
+    ensureProfilesLoaded,
     friendships,
     friendRequests,
     blocks,

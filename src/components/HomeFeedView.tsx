@@ -10,8 +10,7 @@ import {
   Loader2,
   FileText,
   Hash,
-  Orbit,
-  ArrowUpRight,
+  Sparkles,
   Camera,
   Archive,
 } from 'lucide-react';
@@ -25,13 +24,12 @@ import {
   serverTimestamp,
 } from 'firebase/firestore';
 import { db, handleFirestoreError, isSafeUrl, OperationType } from '../lib/firebase';
-import { uploadMediaFiles, callNexoraGimini } from '../lib/api';
+import { uploadMediaFiles, callNexoraChatGpt } from '../lib/api';
 import { useNexora } from '../context/NexoraContext';
 import { Avatar } from './Avatar';
 import { ShareNoteBar } from './ShareNoteBar';
 import { PostCard } from './PostCard';
 import { MusicLibrary } from './MusicLibraryModal';
-import { UNIVERSE_FEATURES, UNIVERSE_CATEGORIES } from '../data/universeCatalog';
 import type { MusicTrack, PostDoc, StoryDoc } from '../types';
 import type { StoryStudioModalProps } from './story/StoryStudioModal';
 
@@ -61,7 +59,7 @@ const STORY_BACKGROUNDS = [
 interface HomeFeedViewProps {
   onOpenProfile: (uid: string) => void;
   onSharePostToMessage: (post: PostDoc) => void;
-  onOpenUniverse: () => void;
+  onOpenGroups?: () => void;
   onOpenReels?: () => void;
   externalOpenComposer?: boolean;
   onComposerHandled?: () => void;
@@ -70,7 +68,7 @@ interface HomeFeedViewProps {
 export function HomeFeedView({
   onOpenProfile,
   onSharePostToMessage,
-  onOpenUniverse,
+  onOpenGroups,
   onOpenReels,
   externalOpenComposer,
   onComposerHandled,
@@ -294,7 +292,7 @@ export function HomeFeedView({
     const seed = caption.trim() || location.trim() || 'sharing a new moment with friends on NEXORA';
     setAiBusy(true);
     try {
-      const res = await callNexoraGimini({ mode, prompt: seed });
+      const res = await callNexoraChatGpt({ mode, prompt: seed });
       if (mode === 'caption') {
         const firstLine = res.text.split('\n').find((l) => l.trim().length > 0) || res.text;
         setCaption(firstLine.replace(/^\d+[\).\s-]+/, '').trim());
@@ -380,36 +378,40 @@ export function HomeFeedView({
 
   return (
     <div className="max-w-2xl mx-auto w-full">
-      {/* NEXORA UNIVERSE Centralized Feature Hub Entry Point */}
-      <button
-        type="button"
-        onClick={onOpenUniverse}
-        className="group relative w-full mb-5 rounded-3xl overflow-hidden bg-gradient-to-r from-[#3B0764] via-[#7C3AED] to-[#EC4899] p-[1px] text-left shadow-lg shadow-purple-600/15 hover:shadow-xl hover:shadow-purple-600/25 transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-purple-500"
-      >
-        <div className="relative rounded-[23px] bg-gradient-to-br from-[#2E1065] via-[#6D28D9] to-[#F97316] px-4 py-3.5 sm:px-5 sm:py-4 flex items-center justify-between gap-3 overflow-hidden">
-          <div
-            aria-hidden="true"
-            className="pointer-events-none absolute -right-10 -top-10 w-36 h-36 rounded-full bg-white/15 blur-2xl group-hover:scale-125 transition-transform duration-500"
-          />
-          <div className="relative z-10 flex items-center gap-3.5 min-w-0">
-            <span className="w-11 h-11 rounded-2xl bg-white/15 backdrop-blur-md border border-white/25 text-white flex items-center justify-center shrink-0 group-hover:rotate-12 transition-transform duration-300">
-              <Orbit className="w-5 h-5" />
-            </span>
-            <div className="min-w-0">
-              <p className="font-display font-extrabold text-sm sm:text-base text-white tracking-tight truncate">
-                NEXORA UNIVERSE · 2040
-              </p>
-              <p className="text-[11px] sm:text-xs text-white/85 truncate">
-                {UNIVERSE_CATEGORIES.length} worlds · {UNIVERSE_FEATURES.length} features · Live Sports &amp; Gemini AI
-              </p>
-            </div>
+      {/* NEXORA MODERN Clean Header */}
+      <section className="mb-5 rounded-3xl bg-white dark:bg-[#131622] border border-zinc-200/90 dark:border-zinc-800 px-5 py-4 flex flex-wrap items-center justify-between gap-3 shadow-xs">
+        <div className="flex items-center gap-3 min-w-0">
+          <div className="w-10 h-10 rounded-2xl nexora-gradient text-white flex items-center justify-center shrink-0 shadow-sm shadow-purple-600/20">
+            <Sparkles className="w-5 h-5" />
           </div>
-          <span className="relative z-10 shrink-0 min-h-[36px] px-3 sm:px-3.5 rounded-xl bg-white/15 hover:bg-white/25 border border-white/20 text-white text-xs font-display font-semibold inline-flex items-center gap-1 backdrop-blur-sm">
-            <span className="hidden sm:inline">Explore</span>
-            <ArrowUpRight className="w-4 h-4 group-hover:translate-x-0.5 group-hover:-translate-y-0.5 transition-transform" />
-          </span>
+          <div className="min-w-0">
+            <h1 className="font-display font-extrabold text-base sm:text-lg tracking-tight text-zinc-950 dark:text-white truncate">
+              NEXORA MODERN
+            </h1>
+            <p className="text-xs text-zinc-500 dark:text-zinc-400 truncate">
+              Connect. Create. Share. Discover.
+            </p>
+          </div>
         </div>
-      </button>
+        <div className="flex items-center gap-2 shrink-0">
+          {onOpenGroups && (
+            <button
+              type="button"
+              onClick={onOpenGroups}
+              className="min-h-[40px] px-3.5 rounded-xl bg-zinc-100 dark:bg-zinc-900 hover:bg-purple-500/10 text-zinc-800 dark:text-zinc-200 text-xs font-semibold transition-colors"
+            >
+              Groups
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => setComposerOpen(true)}
+            className="min-h-[40px] px-4 rounded-xl nexora-gradient text-white text-xs font-semibold inline-flex items-center gap-1.5 shadow-sm hover:opacity-95 transition-opacity"
+          >
+            <Plus className="w-4 h-4" /> Create
+          </button>
+        </div>
+      </section>
 
       {/* Share Notes tray (also featured at top of Profile) */}
       <ShareNoteBar variant="home" onOpenProfile={onOpenProfile} />
@@ -620,7 +622,7 @@ export function HomeFeedView({
               className="mt-3 w-full p-3.5 rounded-2xl bg-zinc-100 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-sm focus:outline-none focus:ring-2 focus:ring-purple-500 resize-none"
             />
 
-            {/* Inline NEXORA Gimini AI helpers */}
+            {/* Inline NEXORA ChatGPT AI helpers */}
             <div className="mt-2 flex items-center gap-2 flex-wrap">
               <button
                 type="button"

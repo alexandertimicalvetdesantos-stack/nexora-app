@@ -39,10 +39,10 @@ import {
   serverTimestamp,
 } from 'firebase/firestore';
 import { db, formatRelativeTime, handleFirestoreError, isSafeUrl, OperationType } from '../../lib/firebase';
-import { callNexoraGimini } from '../../lib/api';
+import { callNexoraChatGpt } from '../../lib/api';
 import { useNexora } from '../../context/NexoraContext';
 import { Avatar, VerifiedBadge } from '../Avatar';
-import { GiminiView } from '../GiminiView';
+import { AskChatGptView } from '../AskChatGptView';
 import { ReelsView } from '../ReelsView';
 import { MusicLibrary } from '../MusicLibraryModal';
 import { CommunitiesView, CreatorStudioView, EventsView, ExploreView } from '../SecondaryHubViews';
@@ -266,7 +266,7 @@ function AITwinScreen() {
       ]
         .filter(Boolean)
         .join('\n');
-      const res = await callNexoraGimini({ mode: 'chat', prompt: personaPrompt, history: messages.slice(-6) });
+      const res = await callNexoraChatGpt({ mode: 'chat', prompt: personaPrompt, history: messages.slice(-6) });
       setMessages([...nextHist, { role: 'model', text: res.text }]);
     } catch (err) {
       setMessages([
@@ -414,7 +414,7 @@ function DreamBuilderScreen() {
     if (!goal.trim() || busy) return;
     setBusy(true);
     try {
-      const res = await callNexoraGimini({
+      const res = await callNexoraChatGpt({
         mode: 'write',
         prompt: `Create a practical, motivating 5-step roadmap to achieve this goal in ${timeframe}: "${goal.trim()}". Output each step on its own numbered line (1. to 5.), clear and actionable, no extra fluff.`,
       });
@@ -569,7 +569,7 @@ function AICreatorStudioScreen({
     if (!seed.trim() || busy) return;
     setBusy(true);
     try {
-      const res = await callNexoraGimini({ mode, prompt: seed.trim() });
+      const res = await callNexoraChatGpt({ mode, prompt: seed.trim() });
       setOutput(res.text);
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Generation failed.', 'error');
@@ -584,7 +584,7 @@ function AICreatorStudioScreen({
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div>
             <h2 className="font-display font-bold text-lg">AI Content Toolkit</h2>
-            <p className="text-xs text-zinc-500">Generate captions, hashtags, alt text, and reel subtitles with Google Gemini.</p>
+            <p className="text-xs text-zinc-500">Generate captions, hashtags, alt text, and reel subtitles with OpenAI ChatGPT.</p>
           </div>
           <div className="flex items-center gap-1 p-1 rounded-xl bg-zinc-100 dark:bg-zinc-900">
             {(
@@ -2370,8 +2370,9 @@ export function UniverseFeatureScreenRouter(props: UniverseScreenRouterProps) {
         return <CommunitiesView />;
 
       // AI Universe
+      case 'nexora-chatgpt':
       case 'nexora-gemini':
-        return <GiminiView />;
+        return <AskChatGptView />;
       case 'ai-twin':
         return <AITwinScreen />;
       case 'dream-builder':

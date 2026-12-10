@@ -28,7 +28,7 @@ import {
 } from 'firebase/firestore';
 import { db, handleFirestoreError, isSafeUrl, OperationType } from '../../lib/firebase';
 import {
-  callNexoraGimini,
+  callNexoraChatGpt,
   fetchSportsNews,
   fetchSportsScoreboard,
   fetchSportsStandings,
@@ -1144,7 +1144,7 @@ export function SportsAiLabScreen({ mode }: { mode: 'predictor' | 'compare' | 'q
       } else {
         prompt = `Create a fun 5-question ${sport} trivia quiz (multiple choice A/B/C/D) about ${inputA.trim() || 'global classics & rules'}, followed by a hidden-at-the-bottom Answer Key.`;
       }
-      const res = await callNexoraGimini({ mode: 'chat', prompt });
+      const res = await callNexoraChatGpt({ mode: 'chat', prompt });
       setResult(res.text);
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'AI Sports request failed.', 'error');
@@ -1166,7 +1166,7 @@ export function SportsAiLabScreen({ mode }: { mode: 'predictor' | 'compare' | 'q
                 : 'Live AI Sports Quiz Arena'}
             </h2>
             <p className="text-xs text-zinc-500">
-              Powered by live Google Gemini · Informational entertainment only (zero betting or odds).
+              Powered by live OpenAI ChatGPT · Informational entertainment only (zero betting or odds).
             </p>
           </div>
           <select

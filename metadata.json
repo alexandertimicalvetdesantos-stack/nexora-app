@@ -1,6 +1,6 @@
 {
   "name": "NEXORA",
-  "description": "Connect. Create. Share. Discover. Global friend-based social media platform with real-time messaging, WebRTC audio and video calls, Share Notes, Stories, Reels, Centralized Music Library, Communities, and NEXORA Gimini AI.",
+  "description": "Connect. Create. Share. Discover. Global friend-based social media platform with real-time messaging, WebRTC audio and video calls, Share Notes, Stories, Reels, Centralized Music Library, Communities, and Ask ChatGPT (OpenAI).",
   "requestFramePermissions": ["camera", "microphone"],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

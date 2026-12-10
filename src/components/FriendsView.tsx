@@ -94,6 +94,18 @@ export function FriendsView({ onOpenProfile, onStartChat }: FriendsViewProps) {
     );
   }, [myFriends, search]);
 
+  const searchDirectory = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    if (!q) return [];
+    return profilesList.filter(
+      (p) =>
+        p.uid !== myUid &&
+        (p.displayName.toLowerCase().includes(q) ||
+          p.username.toLowerCase().includes(q) ||
+          (p.location || '').toLowerCase().includes(q))
+    );
+  }, [myUid, profilesList, search]);
+
   const onlineFriends = filteredFriends.filter((p) => onlineUids.has(p.uid));
   const offlineFriends = filteredFriends.filter((p) => !onlineUids.has(p.uid));
 
@@ -161,6 +173,96 @@ export function FriendsView({ onOpenProfile, onStartChat }: FriendsViewProps) {
         ))}
       </div>
 
+      {/* Global Live Friend Search Results (shows all 7 relationship states immediately) */}
+      {search.trim().length > 0 && (
+        <section className="rounded-3xl bg-white dark:bg-[#131622] border border-zinc-200 dark:border-zinc-800 p-4 space-y-3">
+          <div className="flex items-center justify-between">
+            <h2 className="text-xs font-bold uppercase tracking-wider text-zinc-500">
+              People Matching &ldquo;{search.trim()}&rdquo; ({searchDirectory.length})
+            </h2>
+            <button
+              type="button"
+              onClick={() => setSearch('')}
+              className="text-xs font-semibold text-purple-600 hover:underline"
+            >
+              Clear
+            </button>
+          </div>
+          {searchDirectory.length === 0 ? (
+            <p className="text-xs text-zinc-500 py-4 text-center">No registered NEXORA users match this search.</p>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              {searchDirectory.map((p) => {
+                const st = getFriendshipStatus(p.uid);
+                return (
+                  <div key={p.uid} className="rounded-2xl bg-zinc-50 dark:bg-zinc-900/60 p-3 flex items-center justify-between gap-2.5">
+                    <div onClick={() => onOpenProfile(p.uid)} className="flex items-center gap-2.5 min-w-0 cursor-pointer">
+                      <Avatar src={p.photoURL} name={p.displayName} size="md" showStatus isOnline={onlineUids.has(p.uid)} />
+                      <div className="min-w-0">
+                        <p className="text-sm font-semibold truncate flex items-center gap-1">
+                          {p.displayName} {p.isVerified && <VerifiedBadge className="w-3.5 h-3.5" />}
+                        </p>
+                        <p className="text-xs text-zinc-500 truncate">@{p.username} · {renderMutuals(p.uid)}</p>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {st === 'NONE' && (
+                        <button
+                          onClick={() => sendFriendRequest(p.uid)}
+                          className="px-3 py-1.5 rounded-xl nexora-gradient text-white text-xs font-semibold inline-flex items-center gap-1"
+                        >
+                          <UserPlus className="w-3.5 h-3.5" /> Add Friend
+                        </button>
+                      )}
+                      {st === 'REQUEST_SENT' && (
+                        <button
+                          onClick={() => cancelFriendRequest(p.uid)}
+                          className="px-3 py-1.5 rounded-xl border border-zinc-300 dark:border-zinc-700 text-xs font-semibold hover:bg-zinc-200/60 dark:hover:bg-zinc-800"
+                        >
+                          Cancel Request
+                        </button>
+                      )}
+                      {st === 'REQUEST_RECEIVED' && (
+                        <>
+                          <button
+                            onClick={() => acceptFriendRequest(p.uid)}
+                            className="px-2.5 py-1.5 rounded-xl nexora-gradient text-white text-xs font-semibold"
+                          >
+                            Accept
+                          </button>
+                          <button
+                            onClick={() => rejectFriendRequest(p.uid)}
+                            className="px-2.5 py-1.5 rounded-xl border border-zinc-300 dark:border-zinc-700 text-xs font-semibold"
+                          >
+                            Reject
+                          </button>
+                        </>
+                      )}
+                      {st === 'FRIENDS' && (
+                        <button
+                          onClick={() => removeFriend(p.uid)}
+                          className="px-3 py-1.5 rounded-xl border border-zinc-300 dark:border-zinc-700 text-xs font-semibold hover:border-red-500/40 hover:text-red-500"
+                        >
+                          Unfriend
+                        </button>
+                      )}
+                      {st === 'BLOCKED' && (
+                        <button
+                          onClick={() => unblockUser(p.uid)}
+                          className="px-3 py-1.5 rounded-xl bg-red-600/10 text-red-600 text-xs font-semibold"
+                        >
+                          Unblock
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      )}
+
       {/* All Friends */}
       {tab === 'friends' && (
         filteredFriends.length === 0 ? (
@@ -219,10 +321,10 @@ export function FriendsView({ onOpenProfile, onStartChat }: FriendsViewProps) {
                     </button>
                     <button
                       onClick={() => removeFriend(p.uid)}
-                      title="Remove Friend"
-                      className="min-h-[38px] min-w-[38px] rounded-xl hover:bg-red-500/10 text-zinc-400 hover:text-red-500 flex items-center justify-center transition-colors"
+                      title="Unfriend"
+                      className="min-h-[38px] px-2.5 rounded-xl border border-zinc-200 dark:border-zinc-700 hover:bg-red-500/10 hover:border-red-500/40 text-zinc-600 dark:text-zinc-300 hover:text-red-500 text-xs font-semibold inline-flex items-center gap-1 transition-colors"
                     >
-                      <UserX className="w-4 h-4" />
+                      <UserX className="w-3.5 h-3.5" /> Unfriend
                     </button>
                   </div>
                 </div>

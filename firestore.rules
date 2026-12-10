@@ -73,7 +73,7 @@ service cloud.firestore {
         data.keys().hasOnly([
           'uid', 'username', 'displayName', 'bio', 'location', 'website', 'photoURL', 'coverURL',
           'education', 'workplace', 'hometown', 'interests', 'socialLinks',
-          'visibility', 'friendsListPrivacy', 'activityVisibility',
+          'visibility', 'friendsListPrivacy', 'activityVisibility', 'messagePrivacy',
           'pinnedPostId', 'featuredPostIds', 'highlights', 'profileFrame', 'profileTrack',
           'isPrivate', 'isVerified', 'theme', 'friendsCount', 'hideActivityStatus', 'lastSeenAt', 'createdAt', 'updatedAt'
         ]) &&
@@ -101,6 +101,7 @@ service cloud.firestore {
         (!('visibility' in data) || data.visibility in ['public', 'friends', 'private']) &&
         (!('friendsListPrivacy' in data) || data.friendsListPrivacy in ['public', 'friends', 'private']) &&
         (!('activityVisibility' in data) || data.activityVisibility in ['public', 'friends', 'private']) &&
+        (!('messagePrivacy' in data) || data.messagePrivacy in ['everyone', 'friends']) &&
         isValidOptionalString(data, 'pinnedPostId', 160) &&
         (!('featuredPostIds' in data) || isValidStringList(data.featuredPostIds, 12)) &&
         (!('highlights' in data) || (data.highlights is list && data.highlights.size() <= 24)) &&
@@ -178,7 +179,7 @@ service cloud.firestore {
         data.kind in ['text', 'photo', 'video', 'reel'] &&
         data.caption is string && data.caption.size() <= 2200 &&
         isValidStringList(data.mediaUrls, 10) &&
-        isValidOptionalString(data, 'coverUrl', 500) &&
+        isValidOptionalString(data, 'coverUrl', 1500) &&
         isValidOptionalString(data, 'filter', 40) &&
         isValidOptionalString(data, 'location', 120) &&
         (!('hashtags' in data) || isValidStringList(data.hashtags, 15)) &&
@@ -207,7 +208,7 @@ service cloud.firestore {
         data.kind in ['text', 'photo', 'video'] &&
         isValidOptionalString(data, 'text', 400) &&
         isValidOptionalString(data, 'bgStyle', 160) &&
-        isValidOptionalString(data, 'mediaUrl', 500) &&
+        isValidOptionalString(data, 'mediaUrl', 1500) &&
         isValidMusicTrack(data) &&
         isValidOptionalString(data, 'stickerType', 30) &&
         isValidOptionalString(data, 'stickerText', 160) &&
@@ -233,17 +234,19 @@ service cloud.firestore {
     function isValidConversation(data) {
       return data.keys().hasAll(['isGroup', 'members', 'createdBy', 'createdAt', 'updatedAt']) &&
         data.keys().hasOnly([
-          'isGroup', 'title', 'members', 'createdBy', 'lastMessageText', 'lastMessageSenderUid',
+          'isGroup', 'title', 'photoURL', 'members', 'admins', 'createdBy', 'lastMessageText', 'lastMessageSenderUid',
           'theme', 'wallpaper', 'disappearingSeconds', 'pinnedMessageId', 'pinnedMessageText', 'pinnedByUid',
           'mutedByUids', 'archivedByUids', 'unreadByUid', 'lastReadMsByUid', 'createdAt', 'updatedAt'
         ]) &&
         data.isGroup is bool && isValidOptionalString(data, 'title', 80) &&
-        data.members is list && data.members.size() >= 2 && data.members.size() <= 25 && data.members[0] is string &&
+        isValidOptionalString(data, 'photoURL', 1500) &&
+        data.members is list && data.members.size() >= 1 && data.members.size() <= 25 && data.members[0] is string &&
+        (!('admins' in data) || isValidStringList(data.admins, 25)) &&
         data.createdBy is string && isValidId(data.createdBy) &&
         isValidOptionalString(data, 'lastMessageText', 300) &&
         isValidOptionalString(data, 'lastMessageSenderUid', 128) &&
         isValidOptionalString(data, 'theme', 30) &&
-        isValidOptionalString(data, 'wallpaper', 500) &&
+        isValidOptionalString(data, 'wallpaper', 1500) &&
         (!('disappearingSeconds' in data) || (data.disappearingSeconds is int && data.disappearingSeconds >= 0)) &&
         isValidOptionalString(data, 'pinnedMessageId', 128) &&
         isValidOptionalString(data, 'pinnedMessageText', 240) &&
@@ -265,7 +268,7 @@ service cloud.firestore {
         data.senderUid is string && isValidId(data.senderUid) &&
         data.kind in ['text', 'image', 'video', 'voice', 'file', 'post_share'] &&
         data.text is string && data.text.size() <= 2000 &&
-        isValidOptionalString(data, 'mediaUrl', 500) &&
+        isValidOptionalString(data, 'mediaUrl', 1500) &&
         isValidOptionalString(data, 'fileName', 160) &&
         (!('durationSeconds' in data) || (data.durationSeconds is int && data.durationSeconds >= 0 && data.durationSeconds <= 3600)) &&
         isValidOptionalString(data, 'replyToId', 128) &&
@@ -310,14 +313,28 @@ service cloud.firestore {
 
     function isValidCommunity(data) {
       return data.keys().hasAll(['name', 'description', 'category', 'privacy', 'creatorUid', 'membersCount', 'createdAt']) &&
-        data.keys().hasOnly(['name', 'description', 'category', 'privacy', 'rules', 'creatorUid', 'membersCount', 'createdAt']) &&
+        data.keys().hasOnly(['name', 'description', 'category', 'privacy', 'photoURL', 'rules', 'creatorUid', 'membersCount', 'createdAt']) &&
         data.name is string && data.name.size() >= 2 && data.name.size() <= 80 &&
         data.description is string && data.description.size() <= 500 &&
         data.category is string && data.category.size() <= 40 &&
         data.privacy in ['public', 'private'] &&
+        isValidOptionalString(data, 'photoURL', 1500) &&
         isValidOptionalString(data, 'rules', 1000) &&
         data.creatorUid is string && isValidId(data.creatorUid) &&
         data.membersCount is int && data.membersCount >= 1;
+    }
+
+    function isCommunitySubAdmin(communityId) {
+      return isSignedIn() &&
+        exists(/databases/$(database)/documents/communities/$(communityId)/members/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/communities/$(communityId)/members/$(request.auth.uid)).data.role in ['owner', 'admin'];
+    }
+
+    function isCommunityManager(communityId) {
+      return isSignedIn() && (
+        get(/databases/$(database)/documents/communities/$(communityId)).data.creatorUid == request.auth.uid ||
+        isCommunitySubAdmin(communityId)
+      );
     }
 
     function isValidEvent(data) {
@@ -386,7 +403,7 @@ service cloud.firestore {
         isValidOptionalString(data, 'subtitle', 240) &&
         isValidOptionalString(data, 'topic', 100) &&
         isValidOptionalString(data, 'mood', 40) &&
-        isValidOptionalString(data, 'mediaUrl', 500) &&
+        isValidOptionalString(data, 'mediaUrl', 1500) &&
         data.hostUid is string && isValidId(data.hostUid) &&
         data.privacy in ['public', 'friends'] &&
         data.memberUids is list && data.memberUids.size() >= 1 && data.memberUids.size() <= 100 &&
@@ -399,7 +416,7 @@ service cloud.firestore {
         data.keys().hasOnly(['title', 'description', 'coverUrl', 'ownerUid', 'memberUids', 'itemsCount', 'createdAt', 'updatedAt']) &&
         data.title is string && data.title.size() >= 1 && data.title.size() <= 100 &&
         isValidOptionalString(data, 'description', 300) &&
-        isValidOptionalString(data, 'coverUrl', 500) &&
+        isValidOptionalString(data, 'coverUrl', 1500) &&
         data.ownerUid is string && isValidId(data.ownerUid) &&
         data.memberUids is list && data.memberUids.size() >= 1 && data.memberUids.size() <= 40 &&
         data.itemsCount is int && data.itemsCount >= 0;
@@ -413,7 +430,7 @@ service cloud.firestore {
         data.memberUids is list && data.memberUids.size() >= 1 && data.memberUids.size() <= 2 &&
         data.title is string && data.title.size() >= 1 && data.title.size() <= 120 &&
         data.message is string && data.message.size() >= 1 && data.message.size() <= 3000 &&
-        isValidOptionalString(data, 'mediaUrl', 500) &&
+        isValidOptionalString(data, 'mediaUrl', 1500) &&
         isValidOptionalString(data, 'mood', 40) &&
         data.unlockDate is string && data.unlockDate.size() <= 20 &&
         data.unlockAtMs is int;
@@ -464,7 +481,7 @@ service cloud.firestore {
             incoming().diff(existing()).affectedKeys().hasOnly([
               'uid', 'username', 'displayName', 'bio', 'location', 'website', 'photoURL', 'coverURL',
               'education', 'workplace', 'hometown', 'interests', 'socialLinks',
-              'visibility', 'friendsListPrivacy', 'activityVisibility',
+              'visibility', 'friendsListPrivacy', 'activityVisibility', 'messagePrivacy',
               'pinnedPostId', 'featuredPostIds', 'highlights', 'profileFrame', 'profileTrack',
               'isPrivate', 'isVerified', 'theme', 'friendsCount', 'hideActivityStatus', 'lastSeenAt', 'createdAt', 'updatedAt'
             ]) && incoming().updatedAt == request.time) ||
@@ -736,6 +753,7 @@ service cloud.firestore {
       allow get: if isSignedIn() && isValidId(conversationId) && (request.auth.uid in existing().members || isAdmin());
       allow list: if isSignedIn() && (request.auth.uid in existing().members || isAdmin());
       allow create: if isSignedIn() && isValidId(conversationId) && isValidConversation(incoming()) &&
+        incoming().members.size() >= 2 &&
         incoming().createdBy == request.auth.uid && request.auth.uid in incoming().members &&
         incoming().createdAt == request.time && incoming().updatedAt == request.time;
       allow update: if isSignedIn() && isValidId(conversationId) && isValidConversation(incoming()) &&
@@ -745,7 +763,15 @@ service cloud.firestore {
           isAdmin() ||
           incoming().diff(existing()).affectedKeys().hasOnly(['lastMessageText', 'lastMessageSenderUid', 'unreadByUid', 'updatedAt']) ||
           incoming().diff(existing()).affectedKeys().hasOnly(['title', 'theme', 'wallpaper', 'disappearingSeconds', 'pinnedMessageId', 'pinnedMessageText', 'pinnedByUid', 'updatedAt']) ||
-          incoming().diff(existing()).affectedKeys().hasOnly(['mutedByUids', 'archivedByUids', 'unreadByUid', 'lastReadMsByUid', 'updatedAt'])
+          incoming().diff(existing()).affectedKeys().hasOnly(['mutedByUids', 'archivedByUids', 'unreadByUid', 'lastReadMsByUid', 'updatedAt']) ||
+          (existing().isGroup == true &&
+            (existing().createdBy == request.auth.uid || ('admins' in existing() && request.auth.uid in existing().admins)) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['title', 'photoURL', 'members', 'admins', 'updatedAt'])) ||
+          (existing().isGroup == true &&
+            request.auth.uid in existing().members &&
+            !(request.auth.uid in incoming().members) &&
+            incoming().members.size() == existing().members.size() - 1 &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['members', 'admins', 'updatedAt']))
         );
       allow delete: if isSignedIn() && isValidId(conversationId) && (existing().createdBy == request.auth.uid || isAdmin());
 
@@ -806,7 +832,7 @@ service cloud.firestore {
       allow delete: if isSignedIn() && isValidId(notificationId) && (existing().recipientUid == request.auth.uid || isAdmin());
     }
 
-    // 15. Communities & Members
+    // 15. Communities / Groups, Members & Join Requests
     match /communities/{communityId} {
       allow get: if isSignedIn() && isValidId(communityId);
       allow list: if isSignedIn() && (existing().privacy in ['public', 'private'] || isAdmin());
@@ -815,19 +841,67 @@ service cloud.firestore {
       allow update: if isSignedIn() && isValidId(communityId) && isValidCommunity(incoming()) &&
         incoming().creatorUid == existing().creatorUid && incoming().createdAt == existing().createdAt && (
           isAdmin() ||
-          (existing().creatorUid == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'description', 'category', 'privacy', 'rules'])) ||
+          ((existing().creatorUid == request.auth.uid || isCommunitySubAdmin(communityId)) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'description', 'category', 'privacy', 'photoURL', 'rules'])) ||
+          ((existing().creatorUid == request.auth.uid || isCommunitySubAdmin(communityId)) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['membersCount']) &&
+            incoming().membersCount >= 1) ||
           (incoming().diff(existing()).affectedKeys().hasOnly(['membersCount']) &&
             (incoming().membersCount == existing().membersCount + 1 || incoming().membersCount == existing().membersCount - 1))
         );
-      allow delete: if isSignedIn() && isValidId(communityId) && (existing().creatorUid == request.auth.uid || isAdmin());
+      allow delete: if isSignedIn() && isValidId(communityId) && (existing().creatorUid == request.auth.uid || isCommunitySubAdmin(communityId) || isAdmin());
 
       match /members/{uid} {
         allow get: if isSignedIn() && isValidId(communityId) && isValidId(uid);
         allow list: if isSignedIn() && isValidId(communityId);
-        allow create: if isSignedIn() && isValidId(communityId) && isValidId(uid) && isOwner(uid) &&
+        allow create: if isSignedIn() && isValidId(communityId) && isValidId(uid) &&
           incoming().keys().hasAll(['uid', 'role', 'joinedAt']) && incoming().keys().hasOnly(['uid', 'role', 'joinedAt']) &&
-          incoming().uid == request.auth.uid && incoming().role in ['owner', 'member'] && incoming().joinedAt == request.time;
-        allow delete: if isSignedIn() && isValidId(communityId) && isValidId(uid) && (isOwner(uid) || isAdmin());
+          incoming().uid == uid && incoming().joinedAt == request.time && (
+            (isOwner(uid) && (
+              (incoming().role == 'member' && get(/databases/$(database)/documents/communities/$(communityId)).data.privacy == 'public') ||
+              (incoming().role == 'owner' && get(/databases/$(database)/documents/communities/$(communityId)).data.creatorUid == request.auth.uid)
+            )) ||
+            (isCommunityManager(communityId) && incoming().role == 'member') ||
+            isAdmin()
+          );
+        allow update: if isSignedIn() && isValidId(communityId) && isValidId(uid) &&
+          (isCommunityManager(communityId) || isAdmin()) &&
+          incoming().uid == existing().uid && incoming().joinedAt == existing().joinedAt &&
+          existing().role != 'owner' &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['role']) &&
+          incoming().role in ['admin', 'member'];
+        allow delete: if isSignedIn() && isValidId(communityId) && isValidId(uid) && (
+          isAdmin() ||
+          (isOwner(uid) && existing().role != 'owner') ||
+          (isCommunityManager(communityId) && existing().role != 'owner') ||
+          get(/databases/$(database)/documents/communities/$(communityId)).data.creatorUid == request.auth.uid
+        );
+      }
+
+      match /joinRequests/{uid} {
+        allow get: if isSignedIn() && isValidId(communityId) && isValidId(uid) &&
+          (isOwner(uid) || isCommunityManager(communityId) || isAdmin());
+        allow list: if isSignedIn() && isValidId(communityId) &&
+          (existing().uid == request.auth.uid || isCommunityManager(communityId) || isAdmin());
+        allow create: if isSignedIn() && isValidId(communityId) && isValidId(uid) && isOwner(uid) &&
+          incoming().keys().hasAll(['uid', 'status', 'createdAt', 'updatedAt']) &&
+          incoming().keys().hasOnly(['uid', 'displayName', 'message', 'status', 'createdAt', 'updatedAt']) &&
+          incoming().uid == request.auth.uid &&
+          isValidOptionalString(incoming(), 'displayName', 80) &&
+          isValidOptionalString(incoming(), 'message', 240) &&
+          incoming().status == 'pending' &&
+          incoming().createdAt == request.time && incoming().updatedAt == request.time;
+        allow update: if isSignedIn() && isValidId(communityId) && isValidId(uid) &&
+          incoming().uid == existing().uid && incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']) && (
+            isAdmin() ||
+            (isCommunityManager(communityId) && existing().status == 'pending' && incoming().status in ['approved', 'rejected']) ||
+            (isOwner(uid) && existing().status == 'pending' && incoming().status == 'cancelled') ||
+            (isOwner(uid) && existing().status in ['rejected', 'cancelled'] && incoming().status == 'pending')
+          );
+        allow delete: if isSignedIn() && isValidId(communityId) && isValidId(uid) &&
+          (isOwner(uid) || isCommunityManager(communityId) || isAdmin());
       }
     }
 
@@ -923,7 +997,7 @@ service cloud.firestore {
           incoming().text is string && incoming().text.size() >= 1 && incoming().text.size() <= 1500 &&
           isValidOptionalString(incoming(), 'branch', 40) &&
           isValidOptionalString(incoming(), 'kind', 30) &&
-          isValidOptionalString(incoming(), 'mediaUrl', 500) &&
+          isValidOptionalString(incoming(), 'mediaUrl', 1500) &&
           isValidOptionalString(incoming(), 'metaJson', 1000) &&
           incoming().createdAt == request.time;
         allow delete: if isSignedIn() && isValidId(roomId) && isValidId(entryId) && (existing().authorUid == request.auth.uid || isAdmin());
@@ -953,7 +1027,7 @@ service cloud.firestore {
           incoming().keys().hasAll(['uploaderUid', 'mediaUrl', 'mediaKind', 'createdAt']) &&
           incoming().keys().hasOnly(['uploaderUid', 'mediaUrl', 'mediaKind', 'caption', 'createdAt']) &&
           incoming().uploaderUid == request.auth.uid &&
-          incoming().mediaUrl is string && incoming().mediaUrl.size() >= 1 && incoming().mediaUrl.size() <= 500 &&
+          incoming().mediaUrl is string && incoming().mediaUrl.size() >= 1 && incoming().mediaUrl.size() <= 1500 &&
           incoming().mediaKind in ['photo', 'video'] &&
           isValidOptionalString(incoming(), 'caption', 240) &&
           incoming().createdAt == request.time;

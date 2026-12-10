@@ -37,14 +37,15 @@
         "location": { "type": "string", "maxLength": 100 },
         "website": { "type": "string", "maxLength": 200 },
         "socialLinks": { "type": "object" },
-        "photoURL": { "type": "string", "maxLength": 500 },
-        "coverURL": { "type": "string", "maxLength": 500 },
+        "photoURL": { "type": "string", "maxLength": 1500 },
+        "coverURL": { "type": "string", "maxLength": 1500 },
         "isPrivate": { "type": "boolean" },
         "isVerified": { "type": "boolean" },
         "theme": { "type": "string", "enum": ["purple", "orange", "pink", "slate", "aurora", "midnight"] },
         "visibility": { "type": "string", "enum": ["public", "friends", "private"] },
         "friendsListPrivacy": { "type": "string", "enum": ["public", "friends", "private"] },
         "activityVisibility": { "type": "string", "enum": ["public", "friends", "private"] },
+        "messagePrivacy": { "type": "string", "enum": ["everyone", "friends"] },
         "pinnedPostId": { "type": "string", "maxLength": 128 },
         "featuredPostIds": { "type": "array" },
         "highlights": { "type": "array" },
@@ -147,7 +148,7 @@
         "kind": { "type": "string", "enum": ["text", "photo", "video", "reel"] },
         "caption": { "type": "string", "maxLength": 2200 },
         "mediaUrls": { "type": "array" },
-        "coverUrl": { "type": "string", "maxLength": 500 },
+        "coverUrl": { "type": "string", "maxLength": 1500 },
         "filter": { "type": "string", "maxLength": 40 },
         "location": { "type": "string", "maxLength": 120 },
         "hashtags": { "type": "array" },
@@ -187,7 +188,7 @@
         "kind": { "type": "string", "enum": ["text", "photo", "video"] },
         "text": { "type": "string", "maxLength": 400 },
         "bgStyle": { "type": "string", "maxLength": 60 },
-        "mediaUrl": { "type": "string", "maxLength": 500 },
+        "mediaUrl": { "type": "string", "maxLength": 1500 },
         "musicTrack": { "type": "object" },
         "stickerType": { "type": "string", "maxLength": 30 },
         "stickerText": { "type": "string", "maxLength": 160 },
@@ -209,12 +210,14 @@
       "properties": {
         "isGroup": { "type": "boolean" },
         "title": { "type": "string", "maxLength": 80 },
+        "photoURL": { "type": "string", "maxLength": 1500 },
         "members": { "type": "array" },
+        "admins": { "type": "array" },
         "createdBy": { "type": "string", "maxLength": 128 },
         "lastMessageText": { "type": "string", "maxLength": 300 },
         "lastMessageSenderUid": { "type": "string", "maxLength": 128 },
         "theme": { "type": "string", "maxLength": 30 },
-        "wallpaper": { "type": "string", "maxLength": 500 },
+        "wallpaper": { "type": "string", "maxLength": 1500 },
         "disappearingSeconds": { "type": "integer" },
         "pinnedMessageId": { "type": "string", "maxLength": 128 },
         "pinnedMessageText": { "type": "string", "maxLength": 240 },
@@ -236,7 +239,7 @@
         "senderUid": { "type": "string", "maxLength": 128 },
         "text": { "type": "string", "maxLength": 2000 },
         "kind": { "type": "string", "enum": ["text", "image", "video", "voice", "file", "post_share"] },
-        "mediaUrl": { "type": "string", "maxLength": 500 },
+        "mediaUrl": { "type": "string", "maxLength": 1500 },
         "fileName": { "type": "string", "maxLength": 160 },
         "durationSeconds": { "type": "integer" },
         "replyToId": { "type": "string", "maxLength": 128 },
@@ -293,19 +296,45 @@
     },
     "Community": {
       "title": "Community",
-      "description": "NEXORA Community separate from friendships.",
+      "description": "NEXORA Group or Community separate from friendships.",
       "type": "object",
       "properties": {
         "name": { "type": "string", "minLength": 2, "maxLength": 80 },
         "description": { "type": "string", "maxLength": 500 },
         "category": { "type": "string", "maxLength": 40 },
         "privacy": { "type": "string", "enum": ["public", "private"] },
+        "photoURL": { "type": "string", "maxLength": 1500 },
         "rules": { "type": "string", "maxLength": 1000 },
         "creatorUid": { "type": "string", "maxLength": 128 },
         "membersCount": { "type": "integer" },
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["name", "description", "category", "privacy", "creatorUid", "membersCount", "createdAt"]
+    },
+    "CommunityMember": {
+      "title": "CommunityMember",
+      "description": "Membership and role record inside a group or community.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "role": { "type": "string", "enum": ["owner", "admin", "member"] },
+        "joinedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "role", "joinedAt"]
+    },
+    "CommunityJoinRequest": {
+      "title": "CommunityJoinRequest",
+      "description": "Private group join request awaiting admin review.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "displayName": { "type": "string", "maxLength": 80 },
+        "message": { "type": "string", "maxLength": 240 },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected", "cancelled"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "status", "createdAt", "updatedAt"]
     },
     "EventItem": {
       "title": "EventItem",
@@ -413,7 +442,7 @@
       "type": "object",
       "properties": {
         "uploaderUid": { "type": "string", "maxLength": 128 },
-        "mediaUrl": { "type": "string", "maxLength": 500 },
+        "mediaUrl": { "type": "string", "maxLength": 1500 },
         "caption": { "type": "string", "maxLength": 240 },
         "createdAt": { "type": "string", "format": "date-time" }
       },
@@ -435,7 +464,7 @@
     },
     "UserVaultItem": {
       "title": "UserVaultItem",
-      "description": "Private owner-only vault record (including Google Gemini chat sessions).",
+      "description": "Private owner-only vault record (including Ask ChatGPT chat sessions).",
       "type": "object",
       "properties": {
         "uid": { "type": "string", "maxLength": 128 },
@@ -477,7 +506,9 @@
     "/conversations/{conversationId}/messages/{messageId}": { "schema": "Message", "description": "Messages inside a conversation." },
     "/calls/{callId}": { "schema": "CallLog", "description": "Audio and video call logs." },
     "/notifications/{notificationId}": { "schema": "Notification", "description": "User activity notifications." },
-    "/communities/{communityId}": { "schema": "Community", "description": "Public and private communities." },
+    "/communities/{communityId}": { "schema": "Community", "description": "Public and private groups and communities." },
+    "/communities/{communityId}/members/{uid}": { "schema": "CommunityMember", "description": "Group members and admins." },
+    "/communities/{communityId}/joinRequests/{uid}": { "schema": "CommunityJoinRequest", "description": "Pending private group join requests." },
     "/events/{eventId}": { "schema": "EventItem", "description": "Live rooms and scheduled events." },
     "/reports/{reportId}": { "schema": "Report", "description": "Moderation reports." },
     "/musicFavorites/{favId}": { "schema": "MusicFavorite", "description": "User favorite and recently played music." },

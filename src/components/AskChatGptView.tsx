@@ -3,13 +3,14 @@ import {
   Activity,
   AlertCircle,
   ArrowUp,
+  Bot,
   Check,
   Code2,
   Copy,
   Edit3,
   Eraser,
-  ExternalLink,
   Globe,
+  GraduationCap,
   ImagePlus,
   Languages,
   Loader2,
@@ -20,6 +21,7 @@ import {
   RefreshCw,
   RotateCcw,
   Search,
+  Sparkles,
   Square,
   Trash2,
   WifiOff,
@@ -40,7 +42,6 @@ import {
 import { db } from '../lib/firebase';
 import { useNexora } from '../context/NexoraContext';
 import {
-  type AiCitation,
   type AiImagePayload,
   type AiStage,
   type AiStatusResponse,
@@ -50,28 +51,23 @@ import {
   streamNexoraAI,
 } from '../lib/api';
 import { FOUNDER_INFO } from '../types';
-import { AiMarkdown, isSafeExternalUrl } from './ai/AiMarkdown';
+import { AiMarkdown } from './ai/AiMarkdown';
 import { AiStatusPanel } from './ai/AiStatusPanel';
 
-type AiMode = 'chat' | 'caption' | 'hashtags' | 'write' | 'translate' | 'moderate' | 'alt_text' | 'subtitles';
-type WebSearchMode = 'auto' | 'on' | 'off';
+type AiMode = 'chat' | 'translate' | 'write' | 'caption' | 'hashtags' | 'moderate' | 'alt_text' | 'subtitles';
 
 interface ChatMessage {
   id: string;
   role: 'user' | 'model';
   text: string;
   createdAt: number;
-  imagePreviewUrl?: string; // ephemeral in-memory preview (omitted from Firestore 48KB payload)
+  imagePreviewUrl?: string;
   hasImage?: boolean;
   provider?: string;
   model?: string;
   taskKind?: string;
   ttftMs?: number;
   latencyMs?: number;
-  citations?: AiCitation[];
-  webSearchUsed?: boolean;
-  webSearchVerified?: boolean;
-  webSearchNote?: string;
   cached?: boolean;
   aborted?: boolean;
   error?: {
@@ -93,7 +89,7 @@ interface ChatSession {
 const MAX_UPLOAD_MB = 6;
 const ALLOWED_IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/webp', 'image/gif'];
 
-async function prepareImageForGemini(file: File): Promise<{
+async function prepareImageForChatGpt(file: File): Promise<{
   payload: AiImagePayload;
   previewUrl: string;
   name: string;
@@ -113,7 +109,6 @@ async function prepareImageForGemini(file: File): Promise<{
       reader.readAsDataURL(blob);
     });
 
-  // For GIF or already small files (<= 1.5MB), send directly without re-encoding
   if (file.type === 'image/gif' || file.size <= 1.5 * 1024 * 1024) {
     const dataUrl = await readAsDataUrl(file);
     const comma = dataUrl.indexOf(',');
@@ -124,7 +119,6 @@ async function prepareImageForGemini(file: File): Promise<{
     };
   }
 
-  // Resize large photos cleanly to max 1600px JPEG for fast upload
   const bitmapUrl = URL.createObjectURL(file);
   try {
     const img = await new Promise<HTMLImageElement>((resolve, reject) => {
@@ -154,7 +148,7 @@ async function prepareImageForGemini(file: File): Promise<{
 }
 
 const MODES: Array<{ id: AiMode; label: string; placeholder: string }> = [
-  { id: 'chat', label: 'Chat', placeholder: 'Ask Google Gemini' },
+  { id: 'chat', label: 'Chat', placeholder: 'Ask ChatGPT anything in English, नेपाली, or 50+ languages…' },
   { id: 'translate', label: 'Translate', placeholder: 'Paste text to translate into the selected language…' },
   { id: 'write', label: 'Rewrite', placeholder: 'Paste text to polish for clarity and tone…' },
   { id: 'caption', label: 'Captions', placeholder: 'Describe your photo or reel for 3 caption options…' },
@@ -165,42 +159,80 @@ const MODES: Array<{ id: AiMode; label: string; placeholder: string }> = [
 ];
 
 const LANGUAGES = [
-  { id: 'auto', label: 'Auto-detect' },
+  { id: 'auto', label: 'Auto-detect Language' },
   { id: 'Nepali', label: 'नेपाली (Nepali)' },
   { id: 'English', label: 'English' },
   { id: 'Hindi', label: 'हिन्दी (Hindi)' },
-  { id: 'German', label: 'Deutsch (German)' },
-  { id: 'French', label: 'Français (French)' },
   { id: 'Spanish', label: 'Español (Spanish)' },
-  { id: 'Portuguese', label: 'Português' },
-  { id: 'Italian', label: 'Italiano' },
+  { id: 'French', label: 'Français (French)' },
+  { id: 'German', label: 'Deutsch (German)' },
   { id: 'Arabic', label: 'العربية (Arabic)' },
-  { id: 'Chinese', label: '中文 (Chinese)' },
+  { id: 'Portuguese', label: 'Português (Portuguese)' },
+  { id: 'Russian', label: 'Русский (Russian)' },
+  { id: 'Chinese (Simplified)', label: '中文 简体 (Chinese Simplified)' },
+  { id: 'Chinese (Traditional)', label: '中文 繁體 (Chinese Traditional)' },
   { id: 'Japanese', label: '日本語 (Japanese)' },
   { id: 'Korean', label: '한국어 (Korean)' },
   { id: 'Bengali', label: 'বাংলা (Bengali)' },
   { id: 'Urdu', label: 'اردو (Urdu)' },
-  { id: 'Russian', label: 'Русский (Russian)' },
+  { id: 'Italian', label: 'Italiano (Italian)' },
+  { id: 'Turkish', label: 'Türkçe (Turkish)' },
+  { id: 'Indonesian', label: 'Bahasa Indonesia' },
+  { id: 'Vietnamese', label: 'Tiếng Việt (Vietnamese)' },
+  { id: 'Thai', label: 'ไทย (Thai)' },
+  { id: 'Polish', label: 'Polski (Polish)' },
+  { id: 'Dutch', label: 'Nederlands (Dutch)' },
+  { id: 'Swedish', label: 'Svenska (Swedish)' },
+  { id: 'Norwegian', label: 'Norsk (Norwegian)' },
+  { id: 'Danish', label: 'Dansk (Danish)' },
+  { id: 'Finnish', label: 'Suomi (Finnish)' },
+  { id: 'Greek', label: 'Ελληνικά (Greek)' },
+  { id: 'Czech', label: 'Čeština (Czech)' },
+  { id: 'Romanian', label: 'Română (Romanian)' },
+  { id: 'Hungarian', label: 'Magyar (Hungarian)' },
+  { id: 'Ukrainian', label: 'Українська (Ukrainian)' },
+  { id: 'Hebrew', label: 'עברית (Hebrew)' },
+  { id: 'Persian', label: 'فارسی (Persian)' },
+  { id: 'Malay', label: 'Bahasa Melayu (Malay)' },
+  { id: 'Filipino', label: 'Filipino / Tagalog' },
+  { id: 'Swahili', label: 'Kiswahili (Swahili)' },
+  { id: 'Tamil', label: 'தமிழ் (Tamil)' },
+  { id: 'Telugu', label: 'తెలుగు (Telugu)' },
+  { id: 'Marathi', label: 'मराठी (Marathi)' },
+  { id: 'Gujarati', label: 'ગુજરાતી (Gujarati)' },
+  { id: 'Punjabi', label: 'ਪੰਜਾਬੀ (Punjabi)' },
+  { id: 'Kannada', label: 'ಕನ್ನಡ (Kannada)' },
+  { id: 'Malayalam', label: 'മലയാളം (Malayalam)' },
+  { id: 'Sinhala', label: 'සිංහල (Sinhala)' },
+  { id: 'Burmese', label: 'မြန်မာ (Burmese)' },
+  { id: 'Khmer', label: 'ខ្មែរ (Khmer)' },
+  { id: 'Serbian', label: 'Српски (Serbian)' },
+  { id: 'Croatian', label: 'Hrvatski (Croatian)' },
+  { id: 'Bulgarian', label: 'Български (Bulgarian)' },
+  { id: 'Slovak', label: 'Slovenčina (Slovak)' },
+  { id: 'Catalan', label: 'Català (Catalan)' },
+  { id: 'Amharic', label: 'አማርኛ (Amharic)' },
+  { id: 'Afrikaans', label: 'Afrikaans' },
 ];
 
 const STAGE_LABELS: Record<AiStage, string> = {
-  connecting: 'Connecting to Google Gemini…',
+  connecting: 'Connecting to OpenAI ChatGPT…',
   thinking: 'Thinking…',
-  switching_provider: 'Switching model…',
-  generating: 'Generating…',
+  switching_provider: 'Optimizing model…',
+  generating: 'Streaming answer…',
   completed: 'Completed',
 };
 
 const QUICK_PROMPTS = [
   {
-    title: 'Multilingual (नेपाली)',
-    prompt: 'नेपालको सबैभन्दा अग्लो हिमाल कुन हो र यसको उचाइ कति छ?',
+    title: 'Nepali (नेपाली)',
+    prompt: 'नेपालको भौगोलिक विविधता र सगरमाथाको बारेमा संक्षिप्त शैक्षिक जानकारी दिनुहोस्।',
     icon: Languages,
   },
   {
-    title: 'Translate to German',
-    prompt: 'Translate to German: Connect, create, share, and discover with NEXORA.',
-    icon: Languages,
+    title: 'Educational Help',
+    prompt: 'Explain Newton’s laws of motion simply with everyday examples and a 3-question quiz.',
+    icon: GraduationCap,
   },
   {
     title: 'Write Code',
@@ -208,13 +240,12 @@ const QUICK_PROMPTS = [
     icon: Code2,
   },
   {
-    title: 'Search Current Info',
-    prompt: 'What are the latest headlines in European football today?',
+    title: 'Global Languages (50+)',
+    prompt: 'Translate "Connect. Create. Share. Discover." into Nepali, Japanese, Spanish, Arabic, French, and German.',
     icon: Globe,
   },
 ];
 
-// Official approved NEXORA Knowledge Base entry (instant answer without an external AI API call)
 const OFFICIAL_FOUNDER_PATTERNS = [
   'who is the founder of nexora',
   'who founded nexora',
@@ -225,6 +256,7 @@ const OFFICIAL_FOUNDER_PATTERNS = [
   'who owns nexora',
   'nexora founder',
   'nexora creator',
+  'santosh timilsena',
   'nexora को संस्थापक',
   'nexora कसले बनायो',
   'नेक्सोरा कसले बनायो',
@@ -234,9 +266,9 @@ const OFFICIAL_FOUNDER_TABLE = `| Field | Information |
 | --- | --- |
 | Name | ${FOUNDER_INFO.name} |
 | From | ${FOUNDER_INFO.from} |
-| Interesting | ${FOUNDER_INFO.interesting} |
-| Position | ${FOUNDER_INFO.position} |
-| Description | ${FOUNDER_INFO.description} |`;
+| Country | ${FOUNDER_INFO.country} |
+| Interests | ${FOUNDER_INFO.interests} |
+| Position | ${FOUNDER_INFO.position} |`;
 
 function isOfficialFounderQuestion(prompt: string): boolean {
   const normalized = prompt
@@ -248,25 +280,18 @@ function isOfficialFounderQuestion(prompt: string): boolean {
   return OFFICIAL_FOUNDER_PATTERNS.some((pat) => normalized.includes(pat));
 }
 
-function GeminiSparkIcon({ className = 'w-5 h-5' }: { className?: string }) {
+function ChatGptBadgeIcon({ className = 'w-5 h-5' }: { className?: string }) {
   return (
-    <svg viewBox="0 0 28 28" fill="none" className={className} aria-hidden="true">
-      <defs>
-        <linearGradient id="geminiSparkGrad" x1="2" y1="2" x2="26" y2="26" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#4285F4" />
-          <stop offset="52%" stopColor="#9B72CB" />
-          <stop offset="100%" stopColor="#D96570" />
-        </linearGradient>
-      </defs>
-      <path
-        d="M14 2C14.7 9.2 18.8 13.3 26 14C18.8 14.7 14.7 18.8 14 26C13.3 18.8 9.2 14.7 2 14C9.2 13.3 13.3 9.2 14 2Z"
-        fill="url(#geminiSparkGrad)"
-      />
-    </svg>
+    <div
+      className={`rounded-xl nexora-gradient text-white flex items-center justify-center shadow-sm ${className}`}
+      aria-hidden="true"
+    >
+      <Bot className="w-[62%] h-[62%]" />
+    </div>
   );
 }
 
-const DRAFT_STORAGE_KEY = 'nexora_gemini_draft_v3';
+const DRAFT_STORAGE_KEY = 'nexora_chatgpt_draft_v1';
 const LOCAL_CHATS_PREFIX = 'nexora_ai_chats_v2_';
 const MAX_PAYLOAD_BYTES = 44000;
 
@@ -281,7 +306,6 @@ function deriveChatTitle(prompt: string): string {
 }
 
 function serializeChatSafe(messages: ChatMessage[]): string {
-  // Strip base64 imagePreviewUrl before saving to stay well under the 48KB Firestore doc cap
   let slice = messages.slice(-60).map(({ imagePreviewUrl: _omit, ...rest }) => rest);
   let json = JSON.stringify({ v: 2, messages: slice });
   while (json.length > MAX_PAYLOAD_BYTES && slice.length > 2) {
@@ -292,20 +316,18 @@ function serializeChatSafe(messages: ChatMessage[]): string {
     slice = slice.slice(-2).map((m) => ({
       ...m,
       text: m.text.slice(0, 12000),
-      citations: (m.citations || []).slice(0, 4),
     }));
     json = JSON.stringify({ v: 2, messages: slice });
   }
   return json;
 }
 
-export function GiminiView() {
+export function AskChatGptView() {
   const { user, myProfile, isAdmin } = useNexora();
   const uid = user?.uid || 'guest';
   const canSyncFirestore = Boolean(user);
   const firstName = (myProfile?.displayName || user?.displayName || '').trim().split(/\s+/)[0] || '';
 
-  // Conversations
   const [sessions, setSessions] = useState<ChatSession[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
@@ -313,10 +335,8 @@ export function GiminiView() {
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
 
-  // Composer & Controls
   const [mode, setMode] = useState<AiMode>('chat');
   const [language, setLanguage] = useState<string>('auto');
-  const [webSearch, setWebSearch] = useState<WebSearchMode>('auto');
   const [input, setInput] = useState<string>(() => {
     try {
       return window.localStorage.getItem(DRAFT_STORAGE_KEY) || '';
@@ -332,25 +352,18 @@ export function GiminiView() {
   const [imageError, setImageError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Streaming & live stage state
   const [isStreaming, setIsStreaming] = useState(false);
   const [liveStage, setLiveStage] = useState<AiStage | null>(null);
   const [liveStageDetail, setLiveStageDetail] = useState<string>('');
   const abortRef = useRef<AbortController | null>(null);
 
-  // Editing an existing user message
   const [editingMsgId, setEditingMsgId] = useState<string | null>(null);
   const [editingDraft, setEditingDraft] = useState('');
-
-  // Copy feedback
   const [copiedId, setCopiedId] = useState<string | null>(null);
-
-  // Network connectivity
   const [isOnline, setIsOnline] = useState<boolean>(() =>
     typeof navigator !== 'undefined' ? navigator.onLine : true
   );
 
-  // Gemini API status panel
   const [statusData, setStatusData] = useState<AiStatusResponse | null>(null);
   const [statusLoading, setStatusLoading] = useState(false);
   const [showStatusPanel, setShowStatusPanel] = useState(false);
@@ -365,7 +378,6 @@ export function GiminiView() {
     [sessions, activeId]
   );
 
-  // Persist unfinished input safely
   useEffect(() => {
     try {
       if (input) window.localStorage.setItem(DRAFT_STORAGE_KEY, input);
@@ -375,7 +387,6 @@ export function GiminiView() {
     }
   }, [input]);
 
-  // Auto-resize composer textarea
   useEffect(() => {
     const el = textareaRef.current;
     if (!el) return;
@@ -383,7 +394,6 @@ export function GiminiView() {
     el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
   }, [input]);
 
-  // Online / offline detection
   useEffect(() => {
     const onOnline = () => setIsOnline(true);
     const onOffline = () => setIsOnline(false);
@@ -395,7 +405,6 @@ export function GiminiView() {
     };
   }, []);
 
-  // Load real Gemini API status snapshot (never fakes Connected)
   const refreshStatus = useCallback(async () => {
     setStatusLoading(true);
     try {
@@ -413,22 +422,24 @@ export function GiminiView() {
     void refreshStatus();
   }, [refreshStatus, uid]);
 
-  // Load local conversation cache immediately
   useEffect(() => {
+    setActiveId(null);
+    syncedIdsRef.current = new Set();
     try {
       const raw = window.localStorage.getItem(`${LOCAL_CHATS_PREFIX}${uid}`);
       if (raw) {
         const parsed = JSON.parse(raw) as ChatSession[];
         if (Array.isArray(parsed)) {
           setSessions(parsed.sort((a, b) => b.updatedAt - a.updatedAt));
+          return;
         }
       }
+      setSessions([]);
     } catch {
-      // ignore corrupted cache
+      setSessions([]);
     }
   }, [uid]);
 
-  // Mirror sessions to localStorage
   useEffect(() => {
     try {
       window.localStorage.setItem(
@@ -440,7 +451,6 @@ export function GiminiView() {
     }
   }, [sessions, uid]);
 
-  // Live Firestore persistence in owner-only userVault/{uid}/items (kind: 'ai_chat')
   useEffect(() => {
     if (!user?.uid) return;
     const colRef = collection(db, 'userVault', user.uid, 'items');
@@ -488,9 +498,7 @@ export function GiminiView() {
           });
         }
       },
-      () => {
-        // Keep local cache if Firestore rules restrict unverified user
-      }
+      () => {}
     );
     return () => unsub();
   }, [user?.uid]);
@@ -520,13 +528,12 @@ export function GiminiView() {
           syncedIdsRef.current.add(session.id);
         }
       } catch {
-        // Local cache preserves the conversation
+        // Local cache preserves conversation
       }
     },
     [canSyncFirestore, user?.uid]
   );
 
-  // Auto-scroll to latest token
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: isStreaming ? 'auto' : 'smooth' });
   }, [
@@ -535,7 +542,6 @@ export function GiminiView() {
     isStreaming,
   ]);
 
-  // Cancel active stream on unmount
   useEffect(() => {
     return () => {
       abortRef.current?.abort();
@@ -585,7 +591,7 @@ export function GiminiView() {
     if (!file) return;
     setImageError(null);
     try {
-      const prepared = await prepareImageForGemini(file);
+      const prepared = await prepareImageForChatGpt(file);
       setAttachedImage(prepared);
       textareaRef.current?.focus();
     } catch (err) {
@@ -659,7 +665,7 @@ export function GiminiView() {
         imagePreviewUrl: imageArg?.previewUrl,
       };
 
-      // Instant approved NEXORA Founder Knowledge Base response — zero external AI API call required!
+      // Instant official NEXORA Founder Knowledge Base response — zero external API call required!
       if (mode === 'chat' && !imageArg && isOfficialFounderQuestion(cleanPrompt)) {
         const instantMsg: ChatMessage = {
           id: makeId('a'),
@@ -731,7 +737,7 @@ export function GiminiView() {
       abortRef.current = controller;
       setIsStreaming(true);
       setLiveStage('connecting');
-      setLiveStageDetail('Connecting to Google Gemini…');
+      setLiveStageDetail('Connecting to OpenAI ChatGPT…');
 
       const updateAssistant = (patch: Partial<ChatMessage>) => {
         setSessions((prev) =>
@@ -753,8 +759,7 @@ export function GiminiView() {
           mode,
           prompt: displayPrompt,
           language,
-          provider: 'gemini',
-          webSearch: imageArg ? 'off' : webSearch,
+          provider: 'openai',
           image: imageArg?.payload,
           history: historyForApi,
           signal: controller.signal,
@@ -767,15 +772,7 @@ export function GiminiView() {
               provider: meta.provider,
               model: meta.model,
               taskKind: meta.taskKind,
-              webSearchUsed: meta.webSearchUsed,
               cached: meta.cached,
-            });
-          },
-          onCitations: (citations, verified, note) => {
-            updateAssistant({
-              citations,
-              webSearchVerified: verified,
-              webSearchNote: note,
             });
           },
           onToken: (_delta, fullText) => {
@@ -791,10 +788,6 @@ export function GiminiView() {
           taskKind: res.taskKind,
           ttftMs: res.ttftMs,
           latencyMs: res.latencyMs,
-          citations: res.citations,
-          webSearchUsed: res.webSearchUsed,
-          webSearchVerified: res.webSearchVerified,
-          webSearchNote: res.webSearchNote,
           cached: res.cached,
           aborted: res.aborted,
         };
@@ -807,7 +800,7 @@ export function GiminiView() {
           apiErr?.message ||
           (err instanceof Error
             ? err.message
-            : 'Google Gemini is currently unavailable. Please retry shortly.');
+            : 'OpenAI ChatGPT is currently unavailable. Please retry shortly.');
         finalAssistantPatch = {
           text: '',
           error: {
@@ -837,7 +830,7 @@ export function GiminiView() {
         });
       }
     },
-    [activeId, isOnline, isStreaming, language, mode, persistSessionToFirestore, sessions, webSearch]
+    [activeId, isOnline, isStreaming, language, mode, persistSessionToFirestore, sessions]
   );
 
   const handleSend = () => {
@@ -905,24 +898,48 @@ export function GiminiView() {
 
   const activeModeObj = MODES.find((m) => m.id === mode) || MODES[0];
 
-  const geminiStatus = useMemo(
-    () => statusData?.providers.find((p) => p.id === 'gemini') || null,
+  const openAiStatus = useMemo(
+    () => statusData?.providers.find((p) => p.id === 'openai') || null,
     [statusData]
   );
 
-  const geminiDotColor = useMemo(() => {
-    if (!geminiStatus) return 'bg-slate-400';
-    if (!geminiStatus.configured) return 'bg-amber-400';
-    if (geminiStatus.status === 'connected' || (geminiStatus.verified && !geminiStatus.coolingDown)) {
-      return 'bg-emerald-500';
+  const aiAvailability = useMemo<'connected' | 'configuration_required' | 'temporarily_unavailable'>(() => {
+    if (!statusData) return 'temporarily_unavailable';
+    if (statusData.availabilityStatus) return statusData.availabilityStatus;
+    if (openAiStatus?.availabilityStatus) return openAiStatus.availabilityStatus;
+    if (!statusData.configured) return 'configuration_required';
+    if (openAiStatus?.status === 'connected' || (openAiStatus?.verified && !openAiStatus?.coolingDown)) {
+      return 'connected';
     }
-    if (geminiStatus.status === 'unavailable' || geminiStatus.coolingDown) return 'bg-red-500';
-    return 'bg-slate-400';
-  }, [geminiStatus]);
+    return 'temporarily_unavailable';
+  }, [openAiStatus, statusData]);
+
+  const statusMeta = useMemo(() => {
+    if (aiAvailability === 'connected') {
+      return {
+        label: 'Connected',
+        dot: 'bg-emerald-500',
+        pillClass: 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300',
+      };
+    }
+    if (aiAvailability === 'configuration_required') {
+      return {
+        label: 'Configuration Required',
+        dot: 'bg-amber-400',
+        pillClass: 'bg-amber-500/15 text-amber-800 dark:text-amber-300',
+      };
+    }
+    return {
+      label: 'Temporarily Unavailable',
+      dot: 'bg-red-500',
+      pillClass: 'bg-red-500/12 text-red-700 dark:text-red-300',
+    };
+  }, [aiAvailability]);
+
+  const statusDotColor = statusMeta.dot;
 
   return (
-    <div className="relative flex h-[calc(100vh-8.5rem)] min-h-[540px] max-h-[880px] w-full rounded-3xl overflow-hidden border border-zinc-200/90 dark:border-zinc-800 bg-white dark:bg-[#131314] shadow-sm">
-      {/* Mobile Sidebar Backdrop */}
+    <div className="relative flex h-[calc(100vh-8.5rem)] min-h-[540px] max-h-[880px] w-full rounded-3xl overflow-hidden border border-zinc-200/90 dark:border-zinc-800 bg-white dark:bg-[#11131D] shadow-sm">
       {sidebarOpen && (
         <div
           className="fixed inset-0 z-30 bg-black/45 lg:hidden"
@@ -930,17 +947,17 @@ export function GiminiView() {
         />
       )}
 
-      {/* Gemini-style Conversations Sidebar */}
+      {/* Conversations Sidebar */}
       <aside
         className={`${
           sidebarOpen ? 'translate-x-0' : '-translate-x-full lg:translate-x-0'
-        } fixed lg:static inset-y-0 left-0 z-40 w-68 shrink-0 flex flex-col border-r border-zinc-200/80 dark:border-zinc-800/90 bg-[#F0F4F9] dark:bg-[#1E1F20] transition-transform duration-200`}
+        } fixed lg:static inset-y-0 left-0 z-40 w-68 shrink-0 flex flex-col border-r border-zinc-200/80 dark:border-zinc-800/90 bg-zinc-50 dark:bg-[#171A26] transition-transform duration-200`}
       >
         <div className="p-3 flex items-center gap-2">
           <button
             type="button"
             onClick={handleNewChat}
-            className="flex-1 inline-flex items-center gap-2 px-3.5 py-2.5 rounded-full text-xs font-medium bg-[#DDE3EA] hover:bg-[#D0D7E0] dark:bg-[#282A2C] dark:hover:bg-[#333537] text-zinc-900 dark:text-zinc-100 transition-colors cursor-pointer"
+            className="flex-1 inline-flex items-center justify-center gap-2 px-3.5 py-2.5 rounded-xl text-xs font-semibold nexora-gradient text-white shadow-sm hover:opacity-95 transition-opacity cursor-pointer"
           >
             <Plus className="w-4 h-4" />
             New chat
@@ -948,14 +965,13 @@ export function GiminiView() {
           <button
             type="button"
             onClick={() => setSidebarOpen(false)}
-            className="lg:hidden p-2 rounded-full hover:bg-zinc-200 dark:hover:bg-zinc-700 text-zinc-600 dark:text-zinc-300 cursor-pointer"
+            className="lg:hidden p-2 rounded-xl hover:bg-zinc-200 dark:hover:bg-zinc-800 text-zinc-600 dark:text-zinc-300 cursor-pointer"
             aria-label="Close sidebar"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
 
-        {/* Search Chat History */}
         <div className="px-3 pb-2.5">
           <div className="relative">
             <Search className="w-3.5 h-3.5 text-zinc-400 absolute left-3 top-1/2 -translate-y-1/2" />
@@ -964,7 +980,7 @@ export function GiminiView() {
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               placeholder="Search chats…"
-              className="w-full pl-8 pr-7 py-1.5 rounded-full text-xs bg-white/80 dark:bg-[#131314] border border-zinc-200/80 dark:border-zinc-700/80 text-zinc-800 dark:text-zinc-100 placeholder:text-zinc-400 focus:outline-none focus:ring-2 focus:ring-blue-500/35"
+              className="w-full pl-8 pr-7 py-1.5 rounded-xl text-xs bg-white dark:bg-[#11131D] border border-zinc-200 dark:border-zinc-700 text-zinc-800 dark:text-zinc-100 placeholder:text-zinc-400 focus:outline-none focus:ring-2 focus:ring-purple-500/40"
             />
             {searchQuery && (
               <button
@@ -979,14 +995,13 @@ export function GiminiView() {
         </div>
 
         <div className="px-4 pt-1 pb-1 text-[11px] font-semibold text-zinc-500 dark:text-zinc-400">
-          Recent
+          Recent Chats
         </div>
 
-        {/* History List */}
         <div className="flex-1 overflow-y-auto px-2 pb-2 space-y-0.5">
           {filteredSessions.length === 0 ? (
             <div className="px-3 py-8 text-center text-xs text-zinc-400">
-              {searchQuery ? 'No matching chats.' : 'Your recent chats appear here.'}
+              {searchQuery ? 'No matching chats.' : 'Your Ask ChatGPT conversations appear here.'}
             </div>
           ) : (
             filteredSessions.map((s) => {
@@ -995,9 +1010,9 @@ export function GiminiView() {
               return (
                 <div
                   key={s.id}
-                  className={`group flex items-center gap-2 px-3 py-2 rounded-full text-xs transition-colors ${
+                  className={`group flex items-center gap-2 px-3 py-2 rounded-xl text-xs transition-colors ${
                     isActive
-                      ? 'bg-[#D3E3FD] dark:bg-[#004A77]/70 text-[#041E49] dark:text-[#C2E7FF] font-medium'
+                      ? 'bg-purple-600/12 text-purple-700 dark:text-purple-300 font-semibold'
                       : 'text-zinc-700 dark:text-zinc-300 hover:bg-zinc-200/70 dark:hover:bg-zinc-800/70'
                   }`}
                 >
@@ -1013,7 +1028,7 @@ export function GiminiView() {
                         if (e.key === 'Enter') void handleRenameCommit(s.id);
                         if (e.key === 'Escape') setRenamingId(null);
                       }}
-                      className="flex-1 min-w-0 px-2 py-0.5 rounded-full bg-white dark:bg-[#131314] border border-blue-400 text-xs text-zinc-900 dark:text-white focus:outline-none"
+                      className="flex-1 min-w-0 px-2 py-0.5 rounded-lg bg-white dark:bg-[#11131D] border border-purple-400 text-xs text-zinc-900 dark:text-white focus:outline-none"
                     />
                   ) : (
                     <button
@@ -1037,7 +1052,7 @@ export function GiminiView() {
                           setRenamingId(s.id);
                           setRenameDraft(s.title);
                         }}
-                        className="p-1 rounded-full hover:bg-black/10 dark:hover:bg-white/10 cursor-pointer"
+                        className="p-1 rounded-lg hover:bg-black/10 dark:hover:bg-white/10 cursor-pointer"
                         title="Rename chat"
                       >
                         <Pencil className="w-3 h-3" />
@@ -1045,7 +1060,7 @@ export function GiminiView() {
                       <button
                         type="button"
                         onClick={() => void handleDeleteSession(s.id)}
-                        className="p-1 rounded-full hover:bg-red-500/15 text-red-500 cursor-pointer"
+                        className="p-1 rounded-lg hover:bg-red-500/15 text-red-500 cursor-pointer"
                         title="Delete chat"
                       >
                         <Trash2 className="w-3 h-3" />
@@ -1058,13 +1073,16 @@ export function GiminiView() {
           )}
         </div>
 
-        {/* Sidebar Footer */}
         <div className="p-3 border-t border-zinc-200/80 dark:border-zinc-800 space-y-1.5 text-[11px] text-zinc-500 dark:text-zinc-400">
           <div className="flex items-center justify-between px-1">
             <span>Engine</span>
-            <span className="font-medium text-zinc-700 dark:text-zinc-200 inline-flex items-center gap-1">
-              <GeminiSparkIcon className="w-3 h-3" /> Google Gemini
+            <span className="font-semibold text-zinc-700 dark:text-zinc-200 inline-flex items-center gap-1">
+              <Sparkles className="w-3 h-3 text-pink-500" /> OpenAI ChatGPT
             </span>
+          </div>
+          <div className="flex items-center justify-between px-1">
+            <span>Languages</span>
+            <span className="font-medium text-zinc-700 dark:text-zinc-200">50+ Supported</span>
           </div>
           <div className="flex items-center justify-between px-1">
             <span>History</span>
@@ -1083,45 +1101,53 @@ export function GiminiView() {
         </div>
       </aside>
 
-      {/* Main Gemini Chat Column */}
+      {/* Main Chat Column */}
       <div className="flex-1 min-w-0 flex flex-col">
-        {/* Clean Gemini Top Bar */}
         <header className="px-3.5 sm:px-5 py-3 border-b border-zinc-100 dark:border-zinc-800/80 flex items-center justify-between gap-2">
           <div className="flex items-center gap-2.5 min-w-0">
             <button
               type="button"
               onClick={() => setSidebarOpen(true)}
-              className="lg:hidden p-2 rounded-full hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-700 dark:text-zinc-200 cursor-pointer"
+              className="lg:hidden p-2 rounded-xl hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-700 dark:text-zinc-200 cursor-pointer"
               aria-label="Open chat history"
             >
               <PanelLeft className="w-4.5 h-4.5" />
             </button>
-            <GeminiSparkIcon className="w-6 h-6 shrink-0" />
+            <ChatGptBadgeIcon className="w-8 h-8 shrink-0" />
             <div className="min-w-0">
               <div className="flex items-center gap-2">
-                <h1 className="text-[15px] sm:text-base font-semibold text-zinc-900 dark:text-zinc-100 tracking-tight truncate">
-                  Google Gemini
+                <h1 className="text-[15px] sm:text-base font-display font-bold text-zinc-900 dark:text-zinc-100 tracking-tight truncate">
+                  Ask ChatGPT
                 </h1>
-                <span className="hidden sm:inline text-[10px] font-medium px-2 py-0.5 rounded-full bg-[#F0F4F9] dark:bg-[#282A2C] text-zinc-600 dark:text-zinc-300">
-                  Official API
+                <span className="hidden sm:inline text-[10px] font-semibold px-2 py-0.5 rounded-md bg-purple-600/10 text-purple-700 dark:text-purple-300">
+                  OpenAI API
                 </span>
               </div>
               <p className="text-[11px] text-zinc-500 dark:text-zinc-400 truncate">
-                Integrated assistant inside NEXORA
+                Fast multilingual assistant · Nepali, English &amp; 50+ global languages
               </p>
             </div>
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={handleNewChat}
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-medium bg-zinc-100 dark:bg-zinc-800 hover:bg-zinc-200 dark:hover:bg-zinc-700 text-zinc-700 dark:text-zinc-200 transition-colors cursor-pointer"
+              title="Start new chat"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">New chat</span>
+            </button>
             {activeSession && activeSession.messages.length > 0 && (
               <button
                 type="button"
                 onClick={() => void handleClearChat()}
-                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-full text-xs font-medium bg-[#F0F4F9] dark:bg-[#282A2C] hover:bg-red-50 dark:hover:bg-red-950/40 hover:text-red-600 dark:hover:text-red-300 text-zinc-700 dark:text-zinc-200 transition-colors cursor-pointer"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-medium bg-zinc-100 dark:bg-zinc-800 hover:bg-red-50 dark:hover:bg-red-950/40 hover:text-red-600 dark:hover:text-red-300 text-zinc-700 dark:text-zinc-200 transition-colors cursor-pointer"
                 title="Clear current chat"
               >
                 <Eraser className="w-3.5 h-3.5" />
-                <span className="hidden sm:inline">Clear chat</span>
+                <span className="hidden sm:inline">Clear</span>
               </button>
             )}
             <button
@@ -1130,23 +1156,23 @@ export function GiminiView() {
                 setShowStatusPanel(true);
                 void refreshStatus();
               }}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-full text-xs font-medium bg-[#F0F4F9] dark:bg-[#282A2C] hover:bg-[#E2E7EE] dark:hover:bg-[#333537] text-zinc-800 dark:text-zinc-100 transition-colors cursor-pointer"
-              title="View live Google Gemini API status and official NEXORA knowledge base"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-medium bg-zinc-100 dark:bg-zinc-800 hover:bg-zinc-200 dark:hover:bg-zinc-700 text-zinc-800 dark:text-zinc-100 transition-colors cursor-pointer"
+              title="View live OpenAI API status and official NEXORA knowledge base"
             >
-              <span className={`w-2 h-2 rounded-full ${geminiDotColor}`} />
-              <Activity className="w-3.5 h-3.5 text-[#1A73E8] dark:text-[#8AB4F8]" />
+              <span className={`w-2 h-2 rounded-full ${statusDotColor}`} />
+              <Activity className="w-3.5 h-3.5 text-purple-600 dark:text-purple-400" />
               <span className="hidden sm:inline">API Status</span>
             </button>
           </div>
         </header>
 
-        {/* Compact Controls Row: Mode, Language, Web Grounding */}
-        <div className="px-3.5 sm:px-5 py-2 border-b border-zinc-100 dark:border-zinc-800/70 bg-zinc-50/50 dark:bg-[#131314] flex flex-wrap items-center gap-2 text-xs">
+        {/* Controls Row: Mode & 50+ Languages */}
+        <div className="px-3.5 sm:px-5 py-2 border-b border-zinc-100 dark:border-zinc-800/70 bg-zinc-50/70 dark:bg-[#141724] flex flex-wrap items-center gap-2 text-xs">
           <select
             value={mode}
             onChange={(e) => setMode(e.target.value as AiMode)}
             aria-label="Assistant mode"
-            className="px-2.5 py-1 rounded-full bg-white dark:bg-[#1E1F20] border border-zinc-200 dark:border-zinc-700 text-zinc-800 dark:text-zinc-100 font-medium focus:outline-none focus:ring-2 focus:ring-blue-500/30"
+            className="px-2.5 py-1.5 rounded-xl bg-white dark:bg-[#1B1F30] border border-zinc-200 dark:border-zinc-700 text-zinc-800 dark:text-zinc-100 font-medium focus:outline-none focus:ring-2 focus:ring-purple-500/40"
           >
             {MODES.map((m) => (
               <option key={m.id} value={m.id}>
@@ -1159,7 +1185,7 @@ export function GiminiView() {
             value={language}
             onChange={(e) => setLanguage(e.target.value)}
             aria-label="Response language"
-            className="px-2.5 py-1 rounded-full bg-white dark:bg-[#1E1F20] border border-zinc-200 dark:border-zinc-700 text-zinc-800 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-blue-500/30"
+            className="px-2.5 py-1.5 rounded-xl bg-white dark:bg-[#1B1F30] border border-zinc-200 dark:border-zinc-700 text-zinc-800 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-purple-500/40 max-w-[230px]"
           >
             {LANGUAGES.map((l) => (
               <option key={l.id} value={l.id}>
@@ -1168,24 +1194,19 @@ export function GiminiView() {
             ))}
           </select>
 
-          <div className="inline-flex rounded-full border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-[#1E1F20] overflow-hidden">
-            {(['auto', 'on', 'off'] as WebSearchMode[]).map((opt) => (
-              <button
-                key={opt}
-                type="button"
-                onClick={() => setWebSearch(opt)}
-                className={`px-2.5 py-1 text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer transition-colors ${
-                  webSearch === opt
-                    ? 'bg-[#1A73E8] text-white'
-                    : 'text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800'
-                }`}
-                title={`Google Search grounding: ${opt}`}
-              >
-                {opt === 'on' && <Globe className="w-3 h-3" />}
-                {opt === 'auto' ? 'Search: Auto' : opt === 'on' ? 'Search On' : 'Off'}
-              </button>
-            ))}
-          </div>
+          {statusData && (
+            <button
+              type="button"
+              onClick={() => {
+                setShowStatusPanel(true);
+                void refreshStatus();
+              }}
+              className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer ${statusMeta.pillClass}`}
+            >
+              <span className={`w-1.5 h-1.5 rounded-full ${statusDotColor}`} />
+              <span>{statusMeta.label}</span>
+            </button>
+          )}
 
           {usage && (
             <span className="ml-auto hidden sm:inline text-[11px] font-mono text-zinc-500 dark:text-zinc-400">
@@ -1194,52 +1215,74 @@ export function GiminiView() {
           )}
         </div>
 
-        {/* Offline Banner */}
         {!isOnline && (
           <div className="px-4 py-2 bg-amber-50 dark:bg-amber-950/50 border-b border-amber-200 dark:border-amber-800 flex items-center gap-2 text-xs text-amber-900 dark:text-amber-200">
             <WifiOff className="w-4 h-4 shrink-0" />
             <span>
-              You are offline. Official NEXORA founder info is still available instantly; live Google Gemini replies require an internet connection.
+              You are offline. Official NEXORA founder info is available instantly; live Ask ChatGPT replies require an internet connection.
             </span>
           </div>
         )}
 
-        {/* Messages / Clean Gemini Welcome Screen */}
+        {/* Messages / Welcome */}
         <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-5">
           {!activeSession || activeSession.messages.length === 0 ? (
-            <div className="max-w-2xl mx-auto py-8 sm:py-12 space-y-7">
+            <div className="max-w-2xl mx-auto py-6 sm:py-10 space-y-6">
               <div className="space-y-1.5">
-                <h2 className="text-3xl sm:text-4xl font-semibold tracking-tight bg-gradient-to-r from-[#4285F4] via-[#9B72CB] to-[#D96570] bg-clip-text text-transparent">
-                  {firstName ? `Hello, ${firstName}` : 'Hello'}
+                <h2 className="text-3xl sm:text-4xl font-display font-bold tracking-tight nexora-gradient-text">
+                  {firstName ? `Hello, ${firstName}` : 'Ask ChatGPT'}
                 </h2>
-                <p className="text-xl sm:text-2xl font-medium text-zinc-400 dark:text-zinc-500">
-                  How can I help you today?
+                <p className="text-lg sm:text-xl font-medium text-zinc-500 dark:text-zinc-400">
+                  Fast answers for general, advanced &amp; educational questions in 50+ languages.
                 </p>
               </div>
 
-              {/* #1 Official First-Visit Suggested Question (instant KB, zero external API call) */}
+              {/* #1 Official Suggested Question */}
               <button
                 type="button"
                 disabled={isStreaming}
                 onClick={() => void executePrompt(FOUNDER_INFO.question)}
-                className="w-full text-left p-4 rounded-2xl bg-[#F0F4F9] dark:bg-[#1E1F20] hover:bg-[#E4ECF7] dark:hover:bg-[#282A2C] border border-[#D3E3FD] dark:border-[#3C4043] transition-colors cursor-pointer disabled:opacity-50"
+                className="w-full text-left p-4 rounded-2xl bg-gradient-to-r from-purple-600/10 via-pink-500/10 to-orange-500/10 hover:from-purple-600/15 hover:to-orange-500/15 border border-purple-500/30 transition-colors cursor-pointer disabled:opacity-50"
               >
                 <div className="flex items-center justify-between gap-3">
                   <div>
-                    <span className="inline-flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wider text-[#1A73E8] dark:text-[#8AB4F8]">
-                      <Zap className="w-3 h-3" /> Suggested · Instant Official Info
+                    <span className="inline-flex items-center gap-1 text-[10px] font-bold uppercase tracking-wider text-purple-600 dark:text-purple-400">
+                      <Zap className="w-3 h-3" /> Official NEXORA Fact · Instant
                     </span>
-                    <div className="text-sm sm:text-base font-semibold text-zinc-900 dark:text-zinc-100 mt-0.5">
+                    <div className="text-sm sm:text-base font-bold text-zinc-900 dark:text-zinc-100 mt-0.5">
                       {FOUNDER_INFO.question}
                     </div>
                   </div>
-                  <div className="w-8 h-8 rounded-full bg-white dark:bg-[#131314] border border-zinc-200 dark:border-zinc-700 flex items-center justify-center shrink-0 text-[#1A73E8] dark:text-[#8AB4F8]">
+                  <div className="w-8 h-8 rounded-xl nexora-gradient text-white flex items-center justify-center shrink-0">
                     <ArrowUp className="w-4 h-4 rotate-45" />
                   </div>
                 </div>
               </button>
 
-              {/* Gemini-style Starter Prompt Cards */}
+              {/* Verified Founder Profile Card Preview */}
+              <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-[#171A26] p-4 grid grid-cols-2 sm:grid-cols-5 gap-2.5 text-xs">
+                <div>
+                  <span className="text-[10px] uppercase text-zinc-400 block">Name</span>
+                  <span className="font-semibold text-zinc-900 dark:text-white">{FOUNDER_INFO.name}</span>
+                </div>
+                <div>
+                  <span className="text-[10px] uppercase text-zinc-400 block">From</span>
+                  <span className="font-semibold text-zinc-900 dark:text-white">{FOUNDER_INFO.from}</span>
+                </div>
+                <div>
+                  <span className="text-[10px] uppercase text-zinc-400 block">Country</span>
+                  <span className="font-semibold text-zinc-900 dark:text-white">{FOUNDER_INFO.country}</span>
+                </div>
+                <div>
+                  <span className="text-[10px] uppercase text-zinc-400 block">Interests</span>
+                  <span className="font-semibold text-zinc-900 dark:text-white">{FOUNDER_INFO.interests}</span>
+                </div>
+                <div>
+                  <span className="text-[10px] uppercase text-zinc-400 block">Position</span>
+                  <span className="font-semibold text-purple-600 dark:text-purple-400">{FOUNDER_INFO.position}</span>
+                </div>
+              </div>
+
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 {QUICK_PROMPTS.map((item) => {
                   const Icon = item.icon;
@@ -1249,16 +1292,16 @@ export function GiminiView() {
                       type="button"
                       disabled={!isOnline || isStreaming}
                       onClick={() => void executePrompt(item.prompt)}
-                      className="text-left p-4 rounded-2xl bg-[#F0F4F9] dark:bg-[#1E1F20] hover:bg-[#E6ECF3] dark:hover:bg-[#282A2C] transition-colors flex flex-col justify-between gap-3 min-h-[96px] cursor-pointer disabled:opacity-50"
+                      className="text-left p-4 rounded-2xl bg-zinc-50 dark:bg-[#171A26] hover:bg-zinc-100 dark:hover:bg-[#1F2333] border border-zinc-200/70 dark:border-zinc-800 transition-colors flex flex-col justify-between gap-3 min-h-[96px] cursor-pointer disabled:opacity-50"
                     >
                       <p className="text-[13px] text-zinc-800 dark:text-zinc-200 leading-snug line-clamp-2">
                         {item.prompt}
                       </p>
                       <div className="flex items-center justify-between">
-                        <span className="text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
+                        <span className="text-[11px] font-semibold text-zinc-500 dark:text-zinc-400">
                           {item.title}
                         </span>
-                        <span className="w-7 h-7 rounded-full bg-white dark:bg-[#131314] flex items-center justify-center text-zinc-700 dark:text-zinc-300">
+                        <span className="w-7 h-7 rounded-xl bg-white dark:bg-[#11131D] flex items-center justify-center text-purple-600 dark:text-purple-400">
                           <Icon className="w-3.5 h-3.5" />
                         </span>
                       </div>
@@ -1268,7 +1311,7 @@ export function GiminiView() {
               </div>
 
               <p className="text-center text-[11px] text-zinc-400 dark:text-zinc-500">
-                Powered by the official Google Gemini API (server-side key). API responses may be affected by upstream quota or availability.
+                Powered by OpenAI ChatGPT (server-side API key). Responses stream in real time.
               </p>
             </div>
           ) : (
@@ -1283,7 +1326,7 @@ export function GiminiView() {
                     <div key={msg.id} className="flex justify-end">
                       <div className="max-w-[85%] sm:max-w-[75%] group">
                         {isEditing ? (
-                          <div className="rounded-2xl border border-[#1A73E8] bg-white dark:bg-[#1E1F20] p-3 space-y-2 shadow-sm min-w-[260px]">
+                          <div className="rounded-2xl border border-purple-500 bg-white dark:bg-[#171A26] p-3 space-y-2 shadow-sm min-w-[260px]">
                             <textarea
                               value={editingDraft}
                               onChange={(e) => setEditingDraft(e.target.value)}
@@ -1295,14 +1338,14 @@ export function GiminiView() {
                               <button
                                 type="button"
                                 onClick={() => setEditingMsgId(null)}
-                                className="px-3 py-1 rounded-full text-xs text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
+                                className="px-3 py-1 rounded-xl text-xs text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
                               >
                                 Cancel
                               </button>
                               <button
                                 type="button"
                                 onClick={() => handleEditUserMessageCommit(idx)}
-                                className="px-3.5 py-1 rounded-full text-xs font-medium bg-[#1A73E8] text-white hover:bg-[#1557B0] cursor-pointer"
+                                className="px-3.5 py-1 rounded-xl text-xs font-semibold nexora-gradient text-white cursor-pointer"
                               >
                                 Update
                               </button>
@@ -1310,15 +1353,15 @@ export function GiminiView() {
                           </div>
                         ) : (
                           <>
-                            <div className="px-4 py-2.5 rounded-3xl rounded-tr-md bg-[#E8F0FE] dark:bg-[#282A2C] text-zinc-900 dark:text-zinc-100 text-sm leading-relaxed whitespace-pre-wrap break-words space-y-2">
+                            <div className="px-4 py-2.5 rounded-2xl rounded-tr-sm bg-purple-600/12 dark:bg-purple-500/20 text-zinc-900 dark:text-zinc-100 text-sm leading-relaxed whitespace-pre-wrap break-words space-y-2">
                               {msg.imagePreviewUrl ? (
                                 <img
                                   src={msg.imagePreviewUrl}
                                   alt="Uploaded question"
-                                  className="max-h-52 w-auto rounded-2xl object-contain border border-black/10 dark:border-white/10"
+                                  className="max-h-52 w-auto rounded-xl object-contain border border-black/10 dark:border-white/10"
                                 />
                               ) : msg.hasImage ? (
-                                <div className="inline-flex items-center gap-1.5 text-[11px] px-2.5 py-1 rounded-full bg-white/70 dark:bg-black/25 text-zinc-600 dark:text-zinc-300">
+                                <div className="inline-flex items-center gap-1.5 text-[11px] px-2.5 py-1 rounded-lg bg-white/70 dark:bg-black/25 text-zinc-600 dark:text-zinc-300">
                                   <ImagePlus className="w-3 h-3" /> Image attached
                                 </div>
                               ) : null}
@@ -1332,14 +1375,14 @@ export function GiminiView() {
                                     setEditingMsgId(msg.id);
                                     setEditingDraft(msg.text);
                                   }}
-                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[11px] text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
                                 >
                                   <Edit3 className="w-3 h-3" /> Edit
                                 </button>
                                 <button
                                   type="button"
                                   onClick={() => void handleCopy(msg.id, msg.text)}
-                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[11px] text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
                                 >
                                   {copiedId === msg.id ? (
                                     <Check className="w-3 h-3 text-emerald-500" />
@@ -1357,14 +1400,11 @@ export function GiminiView() {
                   );
                 }
 
-                // Assistant (Google Gemini / Official Knowledge Base) message
                 return (
                   <div key={msg.id} className="flex items-start gap-3">
-                    <div className="w-7 h-7 rounded-full flex items-center justify-center shrink-0 mt-0.5 bg-[#F0F4F9] dark:bg-[#1E1F20]">
-                      <GeminiSparkIcon
-                        className={`w-4.5 h-4.5 ${isLast && isStreaming ? 'animate-spin' : ''}`}
-                      />
-                    </div>
+                    <ChatGptBadgeIcon
+                      className={`w-7 h-7 shrink-0 mt-0.5 ${isLast && isStreaming ? 'animate-pulse' : ''}`}
+                    />
                     <div className="flex-1 min-w-0 space-y-2">
                       {msg.error ? (
                         <div className="p-4 rounded-2xl border border-red-200 dark:border-red-900/70 bg-red-50/75 dark:bg-red-950/30 space-y-2.5">
@@ -1372,21 +1412,44 @@ export function GiminiView() {
                             <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
                             <div className="space-y-1 text-xs sm:text-sm">
                               <div className="font-semibold">
-                                Google Gemini unavailable
+                                {msg.error.code === 'OPENAI_API_KEY_MISSING' || msg.error.code === 'API_KEY_INVALID'
+                                  ? 'ChatGPT Configuration Required'
+                                  : msg.error.code === 'UNAUTHENTICATED' || msg.error.code === 'TOKEN_EXPIRED'
+                                    ? 'Session Refresh Required'
+                                    : msg.error.code === 'QUOTA_EXHAUSTED'
+                                      ? 'OpenAI Quota Exhausted'
+                                      : msg.error.code === 'RATE_LIMITED'
+                                        ? 'Rate Limit Reached'
+                                        : msg.error.code === 'TIMEOUT' || msg.error.code === 'NETWORK_ERROR'
+                                          ? 'Connection Interrupted'
+                                          : 'Ask ChatGPT Error'}
                                 {msg.error.status ? ` (HTTP ${msg.error.status})` : ''}
                                 {msg.error.code ? ` · ${msg.error.code}` : ''}
                               </div>
                               <p className="text-xs leading-relaxed opacity-90">{msg.error.message}</p>
+                              {msg.error.code === 'OPENAI_API_KEY_MISSING' && (
+                                <p className="text-[11px] opacity-85 pt-0.5">
+                                  Server setup: set <code className="font-mono">OPENAI_API_KEY</code> in your backend environment variables and restart the backend server.
+                                </p>
+                              )}
                             </div>
                           </div>
                           <div className="flex flex-wrap items-center gap-2">
                             <button
                               type="button"
                               disabled={!isOnline || isStreaming}
-                              onClick={() => handleRegenerate(idx)}
-                              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full text-xs font-medium bg-red-600 hover:bg-red-700 text-white disabled:opacity-50 cursor-pointer"
+                              onClick={async () => {
+                                if (user && (msg.error?.code === 'UNAUTHENTICATED' || msg.error?.code === 'TOKEN_EXPIRED')) {
+                                  await user.getIdToken(true).catch(() => {});
+                                }
+                                handleRegenerate(idx);
+                              }}
+                              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl text-xs font-medium bg-red-600 hover:bg-red-700 text-white disabled:opacity-50 cursor-pointer"
                             >
-                              <RotateCcw className="w-3 h-3" /> Retry
+                              <RotateCcw className="w-3 h-3" />{' '}
+                              {msg.error.code === 'UNAUTHENTICATED' || msg.error.code === 'TOKEN_EXPIRED'
+                                ? 'Refresh Session & Retry'
+                                : 'Retry'}
                             </button>
                             <button
                               type="button"
@@ -1394,9 +1457,9 @@ export function GiminiView() {
                                 setShowStatusPanel(true);
                                 void refreshStatus();
                               }}
-                              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full text-xs font-medium text-red-700 dark:text-red-200 hover:bg-red-100/70 dark:hover:bg-red-900/30 cursor-pointer"
+                              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl text-xs font-medium text-red-700 dark:text-red-200 hover:bg-red-100/70 dark:hover:bg-red-900/30 cursor-pointer"
                             >
-                              Check API Status
+                              Check AI Status
                             </button>
                           </div>
                         </div>
@@ -1404,7 +1467,7 @@ export function GiminiView() {
                         <div className="pt-0.5">
                           {isLast && isStreaming && !msg.text ? (
                             <div className="flex items-center gap-2 text-xs text-zinc-500 dark:text-zinc-400 py-1.5">
-                              <Loader2 className="w-3.5 h-3.5 animate-spin text-[#4285F4]" />
+                              <Loader2 className="w-3.5 h-3.5 animate-spin text-purple-600" />
                               <span>{liveStageDetail || (liveStage ? STAGE_LABELS[liveStage] : 'Thinking…')}</span>
                             </div>
                           ) : (
@@ -1416,53 +1479,20 @@ export function GiminiView() {
                               Response stopped.
                             </div>
                           )}
-
-                          {/* Verified Google Search Citations */}
-                          {msg.citations && msg.citations.length > 0 && (
-                            <div className="mt-3 pt-2.5 border-t border-zinc-200/80 dark:border-zinc-800 space-y-1.5">
-                              <div className="text-[11px] font-medium text-zinc-500 dark:text-zinc-400 flex items-center gap-1">
-                                <Globe className="w-3 h-3 text-[#4285F4]" />
-                                Sources ({msg.citations.length})
-                              </div>
-                              <div className="flex flex-wrap gap-1.5">
-                                {msg.citations
-                                  .filter((c) => isSafeExternalUrl(c.url))
-                                  .map((c, ci) => (
-                                    <a
-                                      key={`${msg.id}-src-${ci}`}
-                                      href={c.url}
-                                      target="_blank"
-                                      rel="noopener noreferrer"
-                                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] bg-[#F0F4F9] dark:bg-[#1E1F20] hover:bg-[#E2E9F3] dark:hover:bg-[#282A2C] text-zinc-700 dark:text-zinc-200 max-w-[260px]"
-                                    >
-                                      <span className="truncate">{c.title || c.domain}</span>
-                                      <ExternalLink className="w-2.5 h-2.5 shrink-0 opacity-60" />
-                                    </a>
-                                  ))}
-                              </div>
-                            </div>
-                          )}
-
-                          {msg.webSearchNote && (
-                            <div className="mt-2 text-[11px] text-amber-700 dark:text-amber-300 bg-amber-50/70 dark:bg-amber-950/30 px-3 py-1.5 rounded-xl">
-                              {msg.webSearchNote}
-                            </div>
-                          )}
                         </div>
                       )}
 
-                      {/* Metadata & Actions */}
                       {!msg.error && msg.text && !(isLast && isStreaming) && (
                         <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-zinc-500 dark:text-zinc-400">
                           <div className="flex flex-wrap items-center gap-1.5">
-                            <span className="font-medium text-zinc-600 dark:text-zinc-300">
+                            <span className="font-semibold text-zinc-700 dark:text-zinc-300">
                               {msg.provider === 'nexora_kb'
                                 ? 'Official NEXORA Knowledge Base'
-                                : 'Google Gemini'}
+                                : 'Ask ChatGPT (OpenAI)'}
                             </span>
                             {msg.provider === 'nexora_kb' ? (
-                              <span className="px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 text-[10px] font-medium">
-                                Instant · No API call
+                              <span className="px-2 py-0.5 rounded-md bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 text-[10px] font-medium">
+                                Instant · Verified
                               </span>
                             ) : (
                               <>
@@ -1472,7 +1502,7 @@ export function GiminiView() {
                                   </span>
                                 )}
                                 {msg.cached && (
-                                  <span className="px-1.5 py-0.5 rounded-full bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 text-[10px]">
+                                  <span className="px-1.5 py-0.5 rounded-md bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 text-[10px]">
                                     Cached
                                   </span>
                                 )}
@@ -1489,20 +1519,20 @@ export function GiminiView() {
                             <button
                               type="button"
                               onClick={() => void handleCopy(msg.id, msg.text)}
-                              className="inline-flex items-center gap-1 px-2 py-1 rounded-full hover:bg-zinc-100 dark:hover:bg-zinc-800 hover:text-zinc-800 dark:hover:text-zinc-100 cursor-pointer"
+                              className="inline-flex items-center gap-1 px-2 py-1 rounded-lg hover:bg-zinc-100 dark:hover:bg-zinc-800 hover:text-zinc-800 dark:hover:text-zinc-100 cursor-pointer"
                             >
                               {copiedId === msg.id ? (
                                 <Check className="w-3 h-3 text-emerald-500" />
                               ) : (
                                 <Copy className="w-3 h-3" />
                               )}
-                              {copiedId === msg.id ? 'Copied' : 'Copy'}
+                              {copiedId === msg.id ? 'Copied' : 'Copy answer'}
                             </button>
                             <button
                               type="button"
                               disabled={isStreaming}
                               onClick={() => handleRegenerate(idx)}
-                              className="inline-flex items-center gap-1 px-2 py-1 rounded-full hover:bg-zinc-100 dark:hover:bg-zinc-800 hover:text-zinc-800 dark:hover:text-zinc-100 disabled:opacity-40 cursor-pointer"
+                              className="inline-flex items-center gap-1 px-2 py-1 rounded-lg hover:bg-zinc-100 dark:hover:bg-zinc-800 hover:text-zinc-800 dark:hover:text-zinc-100 disabled:opacity-40 cursor-pointer"
                             >
                               <RefreshCw className="w-3 h-3" /> Regenerate
                             </button>
@@ -1518,8 +1548,8 @@ export function GiminiView() {
           )}
         </div>
 
-        {/* Clean Gemini Pill Composer with Image Question Support */}
-        <div className="px-3.5 sm:px-6 pb-3.5 pt-2 bg-white dark:bg-[#131314]">
+        {/* Composer */}
+        <div className="px-3.5 sm:px-6 pb-3.5 pt-2 bg-white dark:bg-[#11131D]">
           <input
             ref={fileInputRef}
             type="file"
@@ -1538,7 +1568,7 @@ export function GiminiView() {
             )}
 
             {attachedImage && (
-              <div className="inline-flex items-center gap-2 p-1.5 pr-2.5 rounded-2xl bg-[#F0F4F9] dark:bg-[#1E1F20] border border-zinc-200 dark:border-zinc-700">
+              <div className="inline-flex items-center gap-2 p-1.5 pr-2.5 rounded-2xl bg-zinc-100 dark:bg-[#171A26] border border-zinc-200 dark:border-zinc-700">
                 <img
                   src={attachedImage.previewUrl}
                   alt="Attachment preview"
@@ -1550,7 +1580,7 @@ export function GiminiView() {
                 <button
                   type="button"
                   onClick={() => setAttachedImage(null)}
-                  className="p-1 rounded-full hover:bg-zinc-200 dark:hover:bg-zinc-700 text-zinc-500 cursor-pointer"
+                  className="p-1 rounded-lg hover:bg-zinc-200 dark:hover:bg-zinc-700 text-zinc-500 cursor-pointer"
                   aria-label="Remove attached image"
                 >
                   <X className="w-3.5 h-3.5" />
@@ -1558,13 +1588,13 @@ export function GiminiView() {
               </div>
             )}
 
-            <div className="flex items-end gap-2 rounded-3xl bg-[#F0F4F9] dark:bg-[#1E1F20] border border-transparent focus-within:border-zinc-300 dark:focus-within:border-zinc-600 px-3 py-2 transition-colors">
+            <div className="flex items-end gap-2 rounded-2xl bg-zinc-100 dark:bg-[#171A26] border border-zinc-200/80 dark:border-zinc-700/80 focus-within:border-purple-500 px-3 py-2 transition-colors">
               <button
                 type="button"
                 disabled={isStreaming}
                 onClick={() => fileInputRef.current?.click()}
-                className="w-9 h-9 rounded-full hover:bg-zinc-200/80 dark:hover:bg-zinc-700/80 text-zinc-600 dark:text-zinc-300 flex items-center justify-center shrink-0 disabled:opacity-40 cursor-pointer"
-                title="Ask a question about an image (JPEG, PNG, WebP, GIF)"
+                className="w-9 h-9 rounded-xl hover:bg-zinc-200/80 dark:hover:bg-zinc-700/80 text-zinc-600 dark:text-zinc-300 flex items-center justify-center shrink-0 disabled:opacity-40 cursor-pointer"
+                title="Ask ChatGPT about an image (JPEG, PNG, WebP, GIF)"
                 aria-label="Upload image"
               >
                 <ImagePlus className="w-4.5 h-4.5" />
@@ -1583,7 +1613,7 @@ export function GiminiView() {
                 maxLength={6000}
                 placeholder={
                   attachedImage
-                    ? 'Ask Google Gemini about this image…'
+                    ? 'Ask ChatGPT about this image…'
                     : isOnline
                       ? activeModeObj.placeholder
                       : 'Offline — ask "Who is the founder of NEXORA?" or reconnect…'
@@ -1594,7 +1624,7 @@ export function GiminiView() {
                 <button
                   type="button"
                   onClick={handleStop}
-                  className="w-9 h-9 rounded-full bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 flex items-center justify-center shrink-0 hover:opacity-90 cursor-pointer"
+                  className="w-9 h-9 rounded-xl bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 flex items-center justify-center shrink-0 hover:opacity-90 cursor-pointer"
                   title="Stop generating"
                   aria-label="Stop generating"
                 >
@@ -1605,7 +1635,7 @@ export function GiminiView() {
                   type="button"
                   disabled={!input.trim() && !attachedImage}
                   onClick={handleSend}
-                  className="w-9 h-9 rounded-full bg-[#1A73E8] hover:bg-[#1557B0] text-white flex items-center justify-center shrink-0 disabled:opacity-35 disabled:cursor-not-allowed transition-colors cursor-pointer"
+                  className="w-9 h-9 rounded-xl nexora-gradient text-white flex items-center justify-center shrink-0 disabled:opacity-35 disabled:cursor-not-allowed transition-opacity cursor-pointer"
                   title="Send message"
                   aria-label="Send message"
                 >
@@ -1614,13 +1644,12 @@ export function GiminiView() {
               )}
             </div>
             <p className="text-center text-[10px] text-zinc-400 dark:text-zinc-500">
-              Google Gemini inside NEXORA · Respects official API rate &amp; quota limits · Double-check important answers.
+              Ask ChatGPT inside NEXORA · Powered by OpenAI · Double-check important answers.
             </p>
           </div>
         </div>
       </div>
 
-      {/* Real Google Gemini API Status & Official Knowledge Base Panel */}
       {showStatusPanel && (
         <AiStatusPanel
           status={statusData}

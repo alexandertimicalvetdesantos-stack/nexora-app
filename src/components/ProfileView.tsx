@@ -45,8 +45,10 @@ import {
   History,
   FileText,
   Search,
+  Flag,
 } from 'lucide-react';
 import {
+  addDoc,
   collection,
   deleteDoc,
   doc,
@@ -75,7 +77,7 @@ import { useNexora } from '../context/NexoraContext';
 import { Avatar, VerifiedBadge } from './Avatar';
 import { ShareNoteBar } from './ShareNoteBar';
 import { PostCard } from './PostCard';
-import type { MusicTrack, PostDoc, Profile, StoryHighlight } from '../types';
+import { APP_ICON_URL, type MusicTrack, type PostDoc, type Profile, type StoryHighlight } from '../types';
 
 const THEME_COVERS: Record<Profile['theme'], string> = {
   purple: 'linear-gradient(135deg, #4C1D95 0%, #7C3AED 50%, #EC4899 100%)',
@@ -248,6 +250,9 @@ export function ProfileView({
   const [viewingHighlight, setViewingHighlight] = useState<StoryHighlight | null>(null);
   const [newHighlightTitle, setNewHighlightTitle] = useState('');
   const [newHighlightGradient, setNewHighlightGradient] = useState(HIGHLIGHT_GRADIENTS[0]);
+  const [reportOpen, setReportOpen] = useState(false);
+  const [reportReason, setReportReason] = useState('');
+  const [reporting, setReporting] = useState(false);
   const [newHighlightPostIds, setNewHighlightPostIds] = useState<string[]>([]);
 
   // Edit form fields
@@ -566,6 +571,19 @@ export function ProfileView({
     }
   };
 
+  const handleUseOriginalLogo = async () => {
+    if (!myUid) return;
+    setUploadingField('photoURL');
+    try {
+      await saveMyProfilePatch({ photoURL: APP_ICON_URL });
+      showToast('Original NEXORA logo applied to your profile.', 'success');
+    } catch (err) {
+      showToast(formatFirestoreError(err).message, 'error');
+    } finally {
+      setUploadingField(null);
+    }
+  };
+
   if (!profile) {
     const isOffline = typeof navigator !== 'undefined' && !navigator.onLine;
     const isStillLoading =
@@ -804,7 +822,11 @@ export function ProfileView({
                 accept="image/*"
                 disabled={uploadingField !== null}
                 className="hidden"
-                onChange={(e) => handlePhotoUpload('coverURL', e.target.files?.[0])}
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  e.target.value = '';
+                  void handlePhotoUpload('coverURL', file);
+                }}
               />
             </label>
           )}
@@ -835,7 +857,11 @@ export function ProfileView({
                     accept="image/*"
                     disabled={uploadingField !== null}
                     className="hidden"
-                    onChange={(e) => handlePhotoUpload('photoURL', e.target.files?.[0])}
+                    onChange={(e) => {
+                      const file = e.target.files?.[0];
+                      e.target.value = '';
+                      void handlePhotoUpload('photoURL', file);
+                    }}
                   />
                 </label>
               )}
@@ -850,6 +876,18 @@ export function ProfileView({
                   >
                     <Pencil className="w-3.5 h-3.5" /> Edit Profile
                   </button>
+                  {profile.photoURL !== APP_ICON_URL && (
+                    <button
+                      type="button"
+                      disabled={uploadingField !== null}
+                      onClick={handleUseOriginalLogo}
+                      className="px-3 py-2 rounded-xl border border-purple-500/40 bg-purple-600/10 text-purple-700 dark:text-purple-300 hover:bg-purple-600/20 text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-60"
+                      title="Set your profile picture to the official NEXORA logo"
+                    >
+                      <img src={APP_ICON_URL} alt="" className="w-4 h-4 rounded object-cover" />
+                      Use NEXORA Logo
+                    </button>
+                  )}
                   <button
                     onClick={() => setQrOpen(true)}
                     className="min-h-[36px] min-w-[36px] px-2.5 rounded-xl border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800 flex items-center justify-center"
@@ -873,85 +911,111 @@ export function ProfileView({
                   {status === 'NONE' && (
                     <button
                       onClick={() => sendFriendRequest(profile.uid)}
-                      className="px-4 py-2 rounded-xl nexora-gradient text-white text-xs font-semibold inline-flex items-center gap-1.5"
+                      className="min-h-[38px] px-4 py-2 rounded-xl nexora-gradient text-white text-xs font-semibold inline-flex items-center gap-1.5"
                     >
                       <UserPlus className="w-3.5 h-3.5" /> Add Friend
                     </button>
                   )}
                   {status === 'REQUEST_SENT' && (
-                    <button
-                      onClick={() => cancelFriendRequest(profile.uid)}
-                      className="px-4 py-2 rounded-xl border border-zinc-300 dark:border-zinc-700 text-xs font-semibold"
-                    >
-                      Request Sent (Cancel)
-                    </button>
+                    <div className="inline-flex items-center gap-1.5">
+                      <span className="min-h-[38px] px-3 py-2 rounded-xl bg-purple-600/10 text-purple-600 dark:text-purple-300 text-xs font-semibold inline-flex items-center gap-1">
+                        <UserCheck className="w-3.5 h-3.5" /> Request Sent
+                      </span>
+                      <button
+                        onClick={() => cancelFriendRequest(profile.uid)}
+                        className="min-h-[38px] px-3.5 py-2 rounded-xl border border-zinc-300 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-xs font-semibold"
+                      >
+                        Cancel Request
+                      </button>
+                    </div>
                   )}
                   {status === 'REQUEST_RECEIVED' && (
                     <>
                       <button
                         onClick={() => acceptFriendRequest(profile.uid)}
-                        className="px-4 py-2 rounded-xl nexora-gradient text-white text-xs font-semibold inline-flex items-center gap-1"
+                        className="min-h-[38px] px-4 py-2 rounded-xl nexora-gradient text-white text-xs font-semibold inline-flex items-center gap-1"
                       >
                         <Check className="w-3.5 h-3.5" /> Accept Request
                       </button>
                       <button
                         onClick={() => rejectFriendRequest(profile.uid)}
-                        className="px-3.5 py-2 rounded-xl border border-zinc-300 dark:border-zinc-700 text-xs font-semibold"
+                        className="min-h-[38px] px-3.5 py-2 rounded-xl border border-zinc-300 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-xs font-semibold"
                       >
-                        Reject
+                        Reject Request
                       </button>
                     </>
                   )}
                   {status === 'FRIENDS' && (
-                    <button
-                      onClick={() => removeFriend(profile.uid)}
-                      className="px-3.5 py-2 rounded-xl border border-zinc-200 dark:border-zinc-700 text-xs font-semibold inline-flex items-center gap-1.5 hover:border-red-500/40 hover:text-red-500"
-                    >
-                      <UserCheck className="w-3.5 h-3.5" /> Friends
-                    </button>
+                    <div className="inline-flex items-center gap-1.5">
+                      <span className="min-h-[38px] px-3 py-2 rounded-xl bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 text-xs font-semibold inline-flex items-center gap-1.5">
+                        <UserCheck className="w-3.5 h-3.5" /> Friends
+                      </span>
+                      <button
+                        onClick={() => removeFriend(profile.uid)}
+                        className="min-h-[38px] px-3 py-2 rounded-xl border border-zinc-200 dark:border-zinc-700 text-xs font-semibold inline-flex items-center gap-1 hover:border-red-500/40 hover:text-red-500 hover:bg-red-500/5"
+                      >
+                        <UserX className="w-3.5 h-3.5" /> Unfriend
+                      </button>
+                    </div>
                   )}
                   {status === 'BLOCKED' ? (
-                    <button
-                      onClick={() => unblockUser(profile.uid)}
-                      className="px-3.5 py-2 rounded-xl bg-red-600/10 text-red-600 text-xs font-semibold"
-                    >
-                      Unblock
-                    </button>
+                    <>
+                      <button
+                        onClick={() => unblockUser(profile.uid)}
+                        className="min-h-[38px] px-3.5 py-2 rounded-xl bg-red-600/10 text-red-600 text-xs font-semibold"
+                      >
+                        Unblock
+                      </button>
+                      <button
+                        onClick={() => setReportOpen(true)}
+                        className="min-h-[38px] px-3 py-2 rounded-xl border border-zinc-200 dark:border-zinc-700 text-xs font-semibold inline-flex items-center gap-1 text-zinc-600 dark:text-zinc-300 hover:text-red-500"
+                        title="Report User"
+                      >
+                        <Flag className="w-3.5 h-3.5" /> Report
+                      </button>
+                    </>
                   ) : (
                     <>
                       <button
                         onClick={() => onStartChat(profile.uid)}
-                        className="px-3.5 py-2 rounded-xl bg-zinc-100 dark:bg-zinc-800 text-xs font-semibold inline-flex items-center gap-1.5"
+                        className="min-h-[38px] px-3.5 py-2 rounded-xl bg-zinc-100 dark:bg-zinc-800 hover:bg-zinc-200 dark:hover:bg-zinc-700 text-xs font-semibold inline-flex items-center gap-1.5"
                       >
                         <MessageSquare className="w-3.5 h-3.5" /> Message
                       </button>
                       <button
                         onClick={() => startCall(profile.uid, 'audio')}
-                        className="p-2 rounded-xl bg-zinc-100 dark:bg-zinc-800 hover:bg-purple-600 hover:text-white"
+                        className="min-h-[38px] min-w-[38px] p-2 rounded-xl bg-zinc-100 dark:bg-zinc-800 hover:bg-purple-600 hover:text-white flex items-center justify-center"
                         title="Audio Call"
                       >
                         <Phone className="w-4 h-4" />
                       </button>
                       <button
                         onClick={() => startCall(profile.uid, 'video')}
-                        className="p-2 rounded-xl bg-zinc-100 dark:bg-zinc-800 hover:bg-pink-500 hover:text-white"
+                        className="min-h-[38px] min-w-[38px] p-2 rounded-xl bg-zinc-100 dark:bg-zinc-800 hover:bg-pink-500 hover:text-white flex items-center justify-center"
                         title="Video Call"
                       >
                         <Video className="w-4 h-4" />
                       </button>
                       <button
                         onClick={() => blockUser(profile.uid, 'restrict')}
-                        className="p-2 rounded-xl text-zinc-400 hover:text-amber-500 hover:bg-amber-500/10"
+                        className="min-h-[38px] min-w-[38px] p-2 rounded-xl text-zinc-400 hover:text-amber-500 hover:bg-amber-500/10 flex items-center justify-center"
                         title="Restrict User"
                       >
                         <ShieldAlert className="w-4 h-4" />
                       </button>
                       <button
                         onClick={() => blockUser(profile.uid, 'block')}
-                        className="p-2 rounded-xl text-zinc-400 hover:text-red-500 hover:bg-red-500/10"
+                        className="min-h-[38px] px-2.5 py-2 rounded-xl text-zinc-500 hover:text-red-500 hover:bg-red-500/10 text-xs font-semibold inline-flex items-center gap-1"
                         title="Block User"
                       >
-                        <Ban className="w-4 h-4" />
+                        <Ban className="w-3.5 h-3.5" /> Block
+                      </button>
+                      <button
+                        onClick={() => setReportOpen(true)}
+                        className="min-h-[38px] px-2.5 py-2 rounded-xl text-zinc-500 hover:text-red-500 hover:bg-red-500/10 text-xs font-semibold inline-flex items-center gap-1"
+                        title="Report User"
+                      >
+                        <Flag className="w-3.5 h-3.5" /> Report
                       </button>
                     </>
                   )}
@@ -1702,6 +1766,42 @@ export function ProfileView({
               </button>
             </div>
             <div className="space-y-3 text-sm">
+              {/* Profile Picture / NEXORA Logo Controls */}
+              <div className="flex flex-wrap items-center justify-between gap-3 p-3 rounded-2xl bg-zinc-50 dark:bg-zinc-900/70 border border-zinc-200 dark:border-zinc-800">
+                <div className="flex items-center gap-3 min-w-0">
+                  <Avatar src={profile.photoURL} name={profile.displayName} size="md" frame={profileFrame} />
+                  <div className="min-w-0">
+                    <p className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">Profile Photo / Logo</p>
+                    <p className="text-[11px] text-zinc-500 truncate">Upload custom photo or apply official NEXORA logo</p>
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <label className={`cursor-pointer px-3 py-1.5 rounded-xl bg-zinc-900 dark:bg-white text-white dark:text-zinc-950 text-[11px] font-semibold inline-flex items-center gap-1 ${uploadingField === 'photoURL' ? 'opacity-60 pointer-events-none' : ''}`}>
+                    {uploadingField === 'photoURL' ? <Loader2 className="w-3 h-3 animate-spin" /> : <Camera className="w-3 h-3" />}
+                    Upload
+                    <input
+                      type="file"
+                      accept="image/*"
+                      disabled={uploadingField !== null}
+                      className="hidden"
+                      onChange={(e) => {
+                        const file = e.target.files?.[0];
+                        e.target.value = '';
+                        void handlePhotoUpload('photoURL', file);
+                      }}
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    disabled={uploadingField !== null}
+                    onClick={handleUseOriginalLogo}
+                    className="px-3 py-1.5 rounded-xl bg-purple-600/10 text-purple-700 dark:text-purple-300 border border-purple-500/30 text-[11px] font-semibold inline-flex items-center gap-1 hover:bg-purple-600/20 disabled:opacity-60"
+                  >
+                    <img src={APP_ICON_URL} alt="" className="w-3.5 h-3.5 rounded object-cover" />
+                    Use Original NEXORA Logo
+                  </button>
+                </div>
+              </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <label className="block">
                   <span className="text-xs font-medium text-zinc-500">Display Name</span>
@@ -2087,6 +2187,74 @@ export function ProfileView({
             >
               Copy Profile Link
             </button>
+          </div>
+        </div>
+      )}
+
+      {/* Report User Modal */}
+      {reportOpen && !isOwn && (
+        <div onClick={() => setReportOpen(false)} className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md rounded-3xl bg-white dark:bg-[#131622] border border-zinc-200 dark:border-zinc-800 p-6 space-y-4"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="font-display font-bold text-lg flex items-center gap-2">
+                <Flag className="w-4 h-4 text-red-500" /> Report {profile.displayName}
+              </h3>
+              <button onClick={() => setReportOpen(false)} className="p-1.5 rounded-lg hover:bg-zinc-100 dark:hover:bg-zinc-800">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-xs text-zinc-500">
+              Reports are stored securely in Firestore for moderation review. Describe why you are reporting this account:
+            </p>
+            <textarea
+              value={reportReason}
+              onChange={(e) => setReportReason(e.target.value.slice(0, 400))}
+              rows={3}
+              placeholder="e.g. Harassment, spam, impersonation, or safety concern..."
+              className="w-full px-3.5 py-2.5 rounded-xl bg-zinc-100 dark:bg-zinc-900 text-sm focus:outline-none resize-none"
+            />
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setReportOpen(false)}
+                className="px-4 py-2 rounded-xl text-xs font-semibold text-zinc-500"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={reporting || reportReason.trim().length < 3}
+                onClick={async () => {
+                  if (!myUid || reportReason.trim().length < 3) return;
+                  setReporting(true);
+                  try {
+                    await addDoc(collection(db, 'reports'), {
+                      reporterUid: myUid,
+                      targetType: 'user',
+                      targetId: profile.uid,
+                      reason: reportReason.trim().slice(0, 400),
+                      status: 'open',
+                      createdAt: serverTimestamp(),
+                      updatedAt: serverTimestamp(),
+                    });
+                    setReportReason('');
+                    setReportOpen(false);
+                    showToast('Report submitted for moderation review.', 'success');
+                  } catch (err) {
+                    showToast(formatFirestoreError(err).message, 'error');
+                    handleFirestoreError(err, OperationType.CREATE, 'reports');
+                  } finally {
+                    setReporting(false);
+                  }
+                }}
+                className="px-5 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-semibold disabled:opacity-50"
+              >
+                {reporting ? 'Submitting...' : 'Submit Report'}
+              </button>
+            </div>
           </div>
         </div>
       )}

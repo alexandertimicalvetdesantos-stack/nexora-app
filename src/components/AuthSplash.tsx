@@ -357,7 +357,7 @@ export function AuthSplash() {
           <span aria-hidden="true">·</span>
           <span>Reels &amp; Stories</span>
           <span aria-hidden="true">·</span>
-          <span>Google Gemini</span>
+          <span>Ask ChatGPT</span>
         </div>
         <button
           onClick={toggleDarkMode}
@@ -398,7 +398,7 @@ export function AuthSplash() {
               Connect. Create. Share. Discover.
             </h1>
             <p className="mt-4 text-base xl:text-lg text-zinc-300 leading-relaxed">
-              A next-generation social network built around real mutual friendships, Share Notes with music previews, vertical Reels, live messaging, WebRTC calls, and Google Gemini.
+              A next-generation social network built around real mutual friendships, Share Notes with music previews, vertical Reels, live messaging, WebRTC calls, and OpenAI ChatGPT.
             </p>
             <div className="mt-8 grid grid-cols-2 sm:grid-cols-4 gap-4 pt-6 border-t border-white/10 text-xs text-zinc-300">
               <div className="flex items-center gap-2">
@@ -436,7 +436,7 @@ export function AuthSplash() {
                 Connect. Create. Share. Discover.
               </h1>
               <p className="text-xs text-zinc-500 dark:text-zinc-400">
-                Real mutual friends · Messaging · Reels · Gemini
+                Real mutual friends · Messaging · Reels · ChatGPT
               </p>
             </div>
           </div>
@@ -635,7 +635,7 @@ export function AuthSplash() {
                         maxLength={80}
                         value={displayName}
                         onChange={(e) => setDisplayName(e.target.value)}
-                        placeholder="Santosh Timilsaina"
+                        placeholder="Santosh Timilsena"
                         className="w-full min-h-[42px] pl-9 pr-3 rounded-xl bg-white dark:bg-[#0D101B] border border-zinc-200 dark:border-zinc-800 text-sm focus:outline-none focus:ring-2 focus:ring-purple-500/60"
                       />
                     </div>

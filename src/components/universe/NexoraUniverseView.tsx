@@ -41,7 +41,7 @@ interface UniversePrefs {
 }
 
 const DEFAULT_PREFS: UniversePrefs = {
-  favorites: ['live-score-center', 'score-prediction', 'nexora-gemini', 'friendship-galaxy'],
+  favorites: ['live-score-center', 'score-prediction', 'nexora-chatgpt', 'friendship-galaxy'],
   recent: [],
   tracked: [],
   theme: 'cosmic',

@@ -32,11 +32,21 @@ import {
   Database,
   Wifi,
   Loader2,
+  ArrowLeft,
+  Camera,
+  UserPlus,
+  UserMinus,
+  UserCheck,
+  Trash2,
+  Settings as SettingsIcon,
+  Link2,
+  Globe,
 } from 'lucide-react';
 import {
   collection,
   addDoc,
   doc,
+  getDoc,
   setDoc,
   deleteDoc,
   updateDoc,
@@ -47,9 +57,10 @@ import {
   limit,
   serverTimestamp,
   increment,
+  writeBatch,
 } from 'firebase/firestore';
-import { db, formatAuthError, formatFirestoreError, formatRelativeTime, handleFirestoreError, OperationType } from '../lib/firebase';
-import { callNexoraGimini, fetchServerHealth } from '../lib/api';
+import { db, formatAuthError, formatFirestoreError, formatRelativeTime, handleFirestoreError, isSafeUrl, OperationType } from '../lib/firebase';
+import { callNexoraChatGpt, fetchServerHealth, uploadMediaFiles } from '../lib/api';
 import { playNexoraSound, type NexoraSoundTone } from '../lib/soundEffects';
 import { useNexora } from '../context/NexoraContext';
 import { Avatar, VerifiedBadge } from './Avatar';
@@ -61,7 +72,15 @@ import {
   MultiplayerMiniGamesPanel,
   MusicDiscoveryChallengePanel,
 } from './universe/Nexora40Suites';
-import { FOUNDER_INFO, type CommunityDoc, type EventDoc, type PostDoc, type ReportDoc } from '../types';
+import {
+  FOUNDER_INFO,
+  type CommunityDoc,
+  type CommunityJoinRequestDoc,
+  type CommunityMemberDoc,
+  type EventDoc,
+  type PostDoc,
+  type ReportDoc,
+} from '../types';
 
 /* ===================== EXPLORE & SEARCH ===================== */
 export function ExploreView({
@@ -282,7 +301,7 @@ export function NotificationsView({ onOpenProfile }: { onOpenProfile: (uid: stri
         .slice(0, 20)
         .map((n) => `- [${n.isRead ? 'read' : 'unread'}] ${n.title}${n.body ? `: ${n.body}` : ''}`)
         .join('\n');
-      const res = await callNexoraGimini({
+      const res = await callNexoraChatGpt({
         mode: 'chat',
         prompt: `Summarize these real NEXORA notifications in 3 concise, friendly bullet points highlighting what needs attention first:\n\n${list}`,
       });
@@ -328,7 +347,7 @@ export function NotificationsView({ onOpenProfile }: { onOpenProfile: (uid: stri
         <div className="rounded-2xl bg-purple-600/5 dark:bg-purple-500/10 border border-purple-500/30 p-4 space-y-1.5">
           <div className="flex items-center justify-between">
             <span className="text-xs font-display font-bold text-purple-600 dark:text-purple-400 inline-flex items-center gap-1.5">
-              <Sparkles className="w-3.5 h-3.5" /> Gemini Notification Summary
+              <Sparkles className="w-3.5 h-3.5" /> ChatGPT Notification Summary
             </span>
             <button type="button" onClick={() => setAiSummary('')} className="text-zinc-400 hover:text-zinc-700" aria-label="Dismiss summary">
               <X className="w-3.5 h-3.5" />
@@ -374,24 +393,71 @@ export function NotificationsView({ onOpenProfile }: { onOpenProfile: (uid: stri
   );
 }
 
-/* ===================== COMMUNITIES ===================== */
-export function CommunitiesView() {
-  const { user, showToast } = useNexora();
+/* ===================== GROUPS & COMMUNITIES ===================== */
+export function CommunitiesView({
+  initialGroupId,
+  onOpenProfile,
+  onClearInitialGroup,
+}: {
+  initialGroupId?: string | null;
+  onOpenProfile?: (uid: string) => void;
+  onClearInitialGroup?: () => void;
+}) {
+  const { user, myProfile, profilesList, profilesMap, onlineUids, getFriendUids, createNotification, showToast } = useNexora();
   const myUid = user?.uid || '';
+
   const [communities, setCommunities] = useState<CommunityDoc[]>([]);
-  const [joinedIds, setJoinedIds] = useState<Set<string>>(new Set());
+  const [myJoinedMap, setMyJoinedMap] = useState<Record<string, 'owner' | 'admin' | 'member'>>({});
+  const [groupSearch, setGroupSearch] = useState('');
+  const [filterKind, setFilterKind] = useState<'all' | 'mine' | 'clubs' | 'fans' | 'tech'>('all');
+
+  // Create group modal
   const [createOpen, setCreateOpen] = useState(false);
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
   const [category, setCategory] = useState('Social Club');
-  const [filterKind, setFilterKind] = useState<'all' | 'clubs' | 'fans' | 'tech'>('all');
   const [privacy, setPrivacy] = useState<'public' | 'private'>('public');
   const [rules, setRules] = useState('');
+  const [createPhotoUrl, setCreatePhotoUrl] = useState('');
+  const [uploadingCreatePhoto, setUploadingCreatePhoto] = useState(false);
 
+  // Selected group detail & management
+  const [selectedGroupId, setSelectedGroupId] = useState<string | null>(initialGroupId || null);
+  const [groupTab, setGroupTab] = useState<'members' | 'requests' | 'settings'>('members');
+  const [members, setMembers] = useState<CommunityMemberDoc[]>([]);
+  const [memberSearch, setMemberSearch] = useState('');
+  const [memberRoleFilter, setMemberRoleFilter] = useState<'all' | 'admins'>('all');
+  const [joinRequests, setJoinRequests] = useState<CommunityJoinRequestDoc[]>([]);
+  const [myJoinRequest, setMyJoinRequest] = useState<CommunityJoinRequestDoc | null>(null);
+
+  // Add / Invite member modal
+  const [addMemberOpen, setAddMemberOpen] = useState(false);
+  const [inviteSearch, setInviteSearch] = useState('');
+  const [busyUid, setBusyUid] = useState<string | null>(null);
+
+  // Settings form state
+  const [editName, setEditName] = useState('');
+  const [editDesc, setEditDesc] = useState('');
+  const [editCategory, setEditCategory] = useState('');
+  const [editPrivacy, setEditPrivacy] = useState<'public' | 'private'>('public');
+  const [editRules, setEditRules] = useState('');
+  const [editPhoto, setEditPhoto] = useState('');
+  const [uploadingGroupPhoto, setUploadingGroupPhoto] = useState(false);
+  const [savingSettings, setSavingSettings] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+
+  useEffect(() => {
+    if (initialGroupId) {
+      setSelectedGroupId(initialGroupId);
+      onClearInitialGroup?.();
+    }
+  }, [initialGroupId, onClearInitialGroup]);
+
+  // Subscribe to communities
   useEffect(() => {
     if (!myUid) return;
     const unsub = onSnapshot(
-      query(collection(db, 'communities'), where('privacy', 'in', ['public', 'private']), limit(60)),
+      query(collection(db, 'communities'), where('privacy', 'in', ['public', 'private']), limit(80)),
       (snap) => {
         setCommunities(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<CommunityDoc, 'id'>) })));
       },
@@ -400,14 +466,145 @@ export function CommunitiesView() {
     return unsub;
   }, [myUid]);
 
+  // Resolve current user's membership across listed groups
+  useEffect(() => {
+    if (!myUid || communities.length === 0) return;
+    let cancelled = false;
+    Promise.all(
+      communities.map(async (c) => {
+        try {
+          const snap = await getDoc(doc(db, 'communities', c.id, 'members', myUid));
+          if (snap.exists()) {
+            const role = (snap.data()?.role || 'member') as 'owner' | 'admin' | 'member';
+            return [c.id, role] as const;
+          }
+          if (c.creatorUid === myUid) return [c.id, 'owner'] as const;
+        } catch {
+          // ignore
+        }
+        return null;
+      })
+    ).then((entries) => {
+      if (cancelled) return;
+      const next: Record<string, 'owner' | 'admin' | 'member'> = {};
+      for (const e of entries) {
+        if (e) next[e[0]] = e[1];
+      }
+      setMyJoinedMap(next);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [communities, myUid]);
+
+  const selectedGroup = communities.find((c) => c.id === selectedGroupId) || null;
+  const myMemberDoc = members.find((m) => m.uid === myUid) || null;
+  const myRole: 'owner' | 'admin' | 'member' | null = selectedGroup
+    ? selectedGroup.creatorUid === myUid
+      ? 'owner'
+      : myMemberDoc?.role || myJoinedMap[selectedGroup.id] || null
+    : null;
+  const isGroupManager = myRole === 'owner' || myRole === 'admin';
+  const isMember = Boolean(myRole);
+
+  // Sync settings form when selecting group
+  useEffect(() => {
+    if (!selectedGroup) return;
+    setEditName(selectedGroup.name || '');
+    setEditDesc(selectedGroup.description || '');
+    setEditCategory(selectedGroup.category || 'Social Club');
+    setEditPrivacy(selectedGroup.privacy || 'public');
+    setEditRules(selectedGroup.rules || '');
+    setEditPhoto(selectedGroup.photoURL || '');
+    setConfirmDelete(false);
+    setMemberSearch('');
+    setMemberRoleFilter('all');
+  }, [selectedGroup?.id]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Subscribe to members of selected group
+  useEffect(() => {
+    if (!myUid || !selectedGroupId) {
+      setMembers([]);
+      return;
+    }
+    const unsub = onSnapshot(
+      query(collection(db, 'communities', selectedGroupId, 'members'), limit(200)),
+      (snap) => {
+        const list = snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<CommunityMemberDoc, 'id'>) }));
+        const rank = { owner: 0, admin: 1, member: 2 };
+        list.sort((a, b) => (rank[a.role] ?? 2) - (rank[b.role] ?? 2));
+        setMembers(list);
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, `communities/${selectedGroupId}/members`)
+    );
+    return unsub;
+  }, [myUid, selectedGroupId]);
+
+  // Subscribe to join requests (admins get full list; non-members check their own single doc)
+  useEffect(() => {
+    if (!myUid || !selectedGroupId) {
+      setJoinRequests([]);
+      setMyJoinRequest(null);
+      return;
+    }
+    if (isGroupManager) {
+      const unsub = onSnapshot(
+        query(collection(db, 'communities', selectedGroupId, 'joinRequests'), limit(100)),
+        (snap) => {
+          setJoinRequests(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<CommunityJoinRequestDoc, 'id'>) })));
+        },
+        (err) => handleFirestoreError(err, OperationType.LIST, `communities/${selectedGroupId}/joinRequests`)
+      );
+      return unsub;
+    } else {
+      const unsub = onSnapshot(
+        doc(db, 'communities', selectedGroupId, 'joinRequests', myUid),
+        (snap) => {
+          setMyJoinRequest(snap.exists() ? { id: snap.id, ...(snap.data() as Omit<CommunityJoinRequestDoc, 'id'>) } : null);
+        },
+        () => setMyJoinRequest(null)
+      );
+      return unsub;
+    }
+  }, [isGroupManager, myUid, selectedGroupId]);
+
+  const handleUploadGroupPhoto = async (files: FileList | null, target: 'create' | 'edit') => {
+    if (!files || files.length === 0) return;
+    const setterBusy = target === 'create' ? setUploadingCreatePhoto : setUploadingGroupPhoto;
+    setterBusy(true);
+    try {
+      const uploaded = await uploadMediaFiles(Array.from(files));
+      const url = uploaded[0]?.url;
+      if (url) {
+        if (target === 'create') {
+          setCreatePhotoUrl(url);
+        } else {
+          setEditPhoto(url);
+          if (selectedGroup && isGroupManager) {
+            await updateDoc(doc(db, 'communities', selectedGroup.id), { photoURL: url });
+            showToast('Group photo updated!', 'success');
+          }
+        }
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to upload group photo.', 'error');
+    } finally {
+      setterBusy(false);
+    }
+  };
+
   const handleCreate = async () => {
-    if (!myUid || name.trim().length < 2) return;
+    if (!myUid || name.trim().length < 2) {
+      showToast('Enter a group name (at least 2 characters).', 'info');
+      return;
+    }
     try {
       const ref = await addDoc(collection(db, 'communities'), {
         name: name.trim().slice(0, 80),
         description: description.trim().slice(0, 500),
-        category: category.slice(0, 40),
+        category: category.trim().slice(0, 40) || 'Social Club',
         privacy,
+        ...(createPhotoUrl ? { photoURL: createPhotoUrl } : {}),
         rules: rules.trim().slice(0, 1000),
         creatorUid: myUid,
         membersCount: 1,
@@ -418,120 +615,933 @@ export function CommunitiesView() {
         role: 'owner',
         joinedAt: serverTimestamp(),
       });
-      setJoinedIds((prev) => new Set(prev).add(ref.id));
+      setMyJoinedMap((prev) => ({ ...prev, [ref.id]: 'owner' }));
       setName('');
       setDescription('');
       setRules('');
+      setCreatePhotoUrl('');
       setCreateOpen(false);
-      showToast('Community created!', 'success');
+      setSelectedGroupId(ref.id);
+      setGroupTab('members');
+      showToast('Group created!', 'success');
     } catch (err) {
+      showToast(formatFirestoreError(err).message, 'error');
       handleFirestoreError(err, OperationType.CREATE, 'communities');
     }
   };
 
-  const toggleJoin = async (c: CommunityDoc) => {
-    if (!myUid) return;
-    const isJoined = joinedIds.has(c.id);
+  const handleJoinPublic = async (c: CommunityDoc) => {
+    if (!myUid || c.privacy !== 'public') return;
     try {
-      if (isJoined) {
-        await deleteDoc(doc(db, 'communities', c.id, 'members', myUid));
-        await updateDoc(doc(db, 'communities', c.id), { membersCount: increment(-1) });
-        setJoinedIds((prev) => {
-          const next = new Set(prev);
-          next.delete(c.id);
-          return next;
-        });
-      } else {
-        await setDoc(doc(db, 'communities', c.id, 'members', myUid), {
-          uid: myUid,
-          role: 'member',
-          joinedAt: serverTimestamp(),
-        });
-        await updateDoc(doc(db, 'communities', c.id), { membersCount: increment(1) });
-        setJoinedIds((prev) => new Set(prev).add(c.id));
-        showToast(`Joined ${c.name}!`, 'success');
-      }
+      await setDoc(doc(db, 'communities', c.id, 'members', myUid), {
+        uid: myUid,
+        role: 'member',
+        joinedAt: serverTimestamp(),
+      });
+      await updateDoc(doc(db, 'communities', c.id), { membersCount: increment(1) });
+      setMyJoinedMap((prev) => ({ ...prev, [c.id]: 'member' }));
+      showToast(`Joined ${c.name}!`, 'success');
     } catch (err) {
+      showToast(formatFirestoreError(err).message, 'error');
       handleFirestoreError(err, OperationType.WRITE, `communities/${c.id}/members/${myUid}`);
     }
   };
 
+  const handleRequestJoin = async (c: CommunityDoc) => {
+    if (!myUid) return;
+    const reqRef = doc(db, 'communities', c.id, 'joinRequests', myUid);
+    try {
+      const snap = await getDoc(reqRef);
+      if (snap.exists() && snap.data()?.status === 'pending') {
+        await updateDoc(reqRef, { status: 'cancelled', updatedAt: serverTimestamp() });
+        showToast('Join request cancelled.', 'info');
+        return;
+      }
+      if (snap.exists()) {
+        await updateDoc(reqRef, { status: 'pending', updatedAt: serverTimestamp() });
+      } else {
+        await setDoc(reqRef, {
+          uid: myUid,
+          displayName: myProfile?.displayName || 'NEXORA Member',
+          message: '',
+          status: 'pending',
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+      await createNotification(
+        c.creatorUid,
+        'group_request',
+        `${myProfile?.displayName || 'Someone'} requested to join ${c.name}`,
+        'Open Group Join Requests to approve or reject.',
+        c.id
+      );
+      showToast('Join request sent to group admins.', 'success');
+    } catch (err) {
+      showToast(formatFirestoreError(err).message, 'error');
+      handleFirestoreError(err, OperationType.WRITE, `communities/${c.id}/joinRequests/${myUid}`);
+    }
+  };
+
+  const handleLeaveGroup = async (c: CommunityDoc) => {
+    if (!myUid) return;
+    if (c.creatorUid === myUid || myRole === 'owner') {
+      showToast('Group owners cannot leave directly. Delete the group in Settings if you wish to close it.', 'info');
+      return;
+    }
+    try {
+      await deleteDoc(doc(db, 'communities', c.id, 'members', myUid));
+      if (c.membersCount > 1) {
+        await updateDoc(doc(db, 'communities', c.id), { membersCount: increment(-1) });
+      }
+      setMyJoinedMap((prev) => {
+        const next = { ...prev };
+        delete next[c.id];
+        return next;
+      });
+      showToast(`Left ${c.name}.`, 'info');
+    } catch (err) {
+      showToast(formatFirestoreError(err).message, 'error');
+      handleFirestoreError(err, OperationType.DELETE, `communities/${c.id}/members/${myUid}`);
+    }
+  };
+
+  const handleAddMemberDirect = async (targetUid: string) => {
+    if (!selectedGroup || !isGroupManager || busyUid) return;
+    if (members.some((m) => m.uid === targetUid)) {
+      showToast('This user is already a member.', 'info');
+      return;
+    }
+    setBusyUid(targetUid);
+    try {
+      await setDoc(doc(db, 'communities', selectedGroup.id, 'members', targetUid), {
+        uid: targetUid,
+        role: 'member',
+        joinedAt: serverTimestamp(),
+      });
+      await updateDoc(doc(db, 'communities', selectedGroup.id), { membersCount: increment(1) });
+      await createNotification(
+        targetUid,
+        'group_added',
+        `You were added to ${selectedGroup.name}`,
+        `${myProfile?.displayName || 'A group admin'} added you to the group.`,
+        selectedGroup.id
+      );
+      showToast(`${profilesMap[targetUid]?.displayName || 'Member'} added to group!`, 'success');
+    } catch (err) {
+      showToast(formatFirestoreError(err).message, 'error');
+      handleFirestoreError(err, OperationType.WRITE, `communities/${selectedGroup.id}/members/${targetUid}`);
+    } finally {
+      setBusyUid(null);
+    }
+  };
+
+  const handleInviteMember = async (targetUid: string) => {
+    if (!selectedGroup) return;
+    const inviteUrl = `${window.location.origin}/?group=${selectedGroup.id}`;
+    await createNotification(
+      targetUid,
+      'group_invite',
+      `${myProfile?.displayName || 'Someone'} invited you to join ${selectedGroup.name}`,
+      inviteUrl,
+      selectedGroup.id
+    );
+    showToast(`Invite sent to ${profilesMap[targetUid]?.displayName || 'member'}!`, 'success');
+  };
+
+  const handleRemoveMember = async (targetUid: string) => {
+    if (!selectedGroup || !isGroupManager) return;
+    const targetMember = members.find((m) => m.uid === targetUid);
+    if (!targetMember || targetMember.role === 'owner') {
+      showToast('The group owner cannot be removed.', 'info');
+      return;
+    }
+    setBusyUid(targetUid);
+    try {
+      await deleteDoc(doc(db, 'communities', selectedGroup.id, 'members', targetUid));
+      if (selectedGroup.membersCount > 1) {
+        await updateDoc(doc(db, 'communities', selectedGroup.id), { membersCount: increment(-1) });
+      }
+      showToast('Member removed from group.', 'info');
+    } catch (err) {
+      showToast(formatFirestoreError(err).message, 'error');
+      handleFirestoreError(err, OperationType.DELETE, `communities/${selectedGroup.id}/members/${targetUid}`);
+    } finally {
+      setBusyUid(null);
+    }
+  };
+
+  const handleToggleAdminRole = async (m: CommunityMemberDoc) => {
+    if (!selectedGroup || !isGroupManager || m.role === 'owner') return;
+    const nextRole = m.role === 'admin' ? 'member' : 'admin';
+    setBusyUid(m.uid);
+    try {
+      await updateDoc(doc(db, 'communities', selectedGroup.id, 'members', m.uid), { role: nextRole });
+      if (nextRole === 'admin') {
+        await createNotification(
+          m.uid,
+          'group_admin',
+          `You are now a Group Admin in ${selectedGroup.name}`,
+          'You can manage members, settings, and join requests.',
+          selectedGroup.id
+        );
+      }
+      showToast(nextRole === 'admin' ? 'Promoted to Group Admin.' : 'Admin role removed.', 'success');
+    } catch (err) {
+      showToast(formatFirestoreError(err).message, 'error');
+      handleFirestoreError(err, OperationType.UPDATE, `communities/${selectedGroup.id}/members/${m.uid}`);
+    } finally {
+      setBusyUid(null);
+    }
+  };
+
+  const handleReviewJoinRequest = async (req: CommunityJoinRequestDoc, approve: boolean) => {
+    if (!selectedGroup || !isGroupManager) return;
+    setBusyUid(req.uid);
+    try {
+      if (approve) {
+        const batch = writeBatch(db);
+        batch.update(doc(db, 'communities', selectedGroup.id, 'joinRequests', req.uid), {
+          status: 'approved',
+          updatedAt: serverTimestamp(),
+        });
+        batch.set(doc(db, 'communities', selectedGroup.id, 'members', req.uid), {
+          uid: req.uid,
+          role: 'member',
+          joinedAt: serverTimestamp(),
+        });
+        batch.update(doc(db, 'communities', selectedGroup.id), {
+          membersCount: increment(1),
+        });
+        await batch.commit();
+        await createNotification(
+          req.uid,
+          'group_approved',
+          `Your request to join ${selectedGroup.name} was approved`,
+          'Welcome to the group!',
+          selectedGroup.id
+        );
+        showToast('Join request approved.', 'success');
+      } else {
+        await updateDoc(doc(db, 'communities', selectedGroup.id, 'joinRequests', req.uid), {
+          status: 'rejected',
+          updatedAt: serverTimestamp(),
+        });
+        showToast('Join request rejected.', 'info');
+      }
+    } catch (err) {
+      showToast(formatFirestoreError(err).message, 'error');
+      handleFirestoreError(err, OperationType.UPDATE, `communities/${selectedGroup.id}/joinRequests/${req.uid}`);
+    } finally {
+      setBusyUid(null);
+    }
+  };
+
+  const handleSaveSettings = async () => {
+    if (!selectedGroup || !isGroupManager || editName.trim().length < 2) {
+      showToast('Group name must be at least 2 characters.', 'info');
+      return;
+    }
+    setSavingSettings(true);
+    try {
+      await updateDoc(doc(db, 'communities', selectedGroup.id), {
+        name: editName.trim().slice(0, 80),
+        description: editDesc.trim().slice(0, 500),
+        category: editCategory.trim().slice(0, 40) || 'Social Club',
+        privacy: editPrivacy,
+        rules: editRules.trim().slice(0, 1000),
+        photoURL: editPhoto.trim().slice(0, 500),
+      });
+      showToast('Group settings saved.', 'success');
+    } catch (err) {
+      showToast(formatFirestoreError(err).message, 'error');
+      handleFirestoreError(err, OperationType.UPDATE, `communities/${selectedGroup.id}`);
+    } finally {
+      setSavingSettings(false);
+    }
+  };
+
+  const handleDeleteGroup = async () => {
+    if (!selectedGroup || !isGroupManager) return;
+    try {
+      const memSnaps = await getDocs(collection(db, 'communities', selectedGroup.id, 'members'));
+      const reqSnaps = await getDocs(collection(db, 'communities', selectedGroup.id, 'joinRequests'));
+      for (const mDoc of memSnaps.docs) {
+        await deleteDoc(mDoc.ref).catch(() => {});
+      }
+      for (const rDoc of reqSnaps.docs) {
+        await deleteDoc(rDoc.ref).catch(() => {});
+      }
+      await deleteDoc(doc(db, 'communities', selectedGroup.id));
+      setSelectedGroupId(null);
+      setConfirmDelete(false);
+      showToast('Group deleted.', 'info');
+    } catch (err) {
+      showToast(formatFirestoreError(err).message, 'error');
+      handleFirestoreError(err, OperationType.DELETE, `communities/${selectedGroup.id}`);
+    }
+  };
+
+  const copyInviteLink = (groupId: string) => {
+    const link = `${window.location.origin}/?group=${groupId}`;
+    navigator.clipboard?.writeText(link).catch(() => {});
+    showToast('Group invite link copied!', 'success');
+  };
+
   const visibleCommunities = communities.filter((c) => {
+    const q = groupSearch.trim().toLowerCase();
+    if (
+      q &&
+      !c.name.toLowerCase().includes(q) &&
+      !c.description.toLowerCase().includes(q) &&
+      !c.category.toLowerCase().includes(q)
+    ) {
+      return false;
+    }
     const cat = (c.category || '').toLowerCase();
     const n = (c.name || '').toLowerCase();
+    if (filterKind === 'mine') return Boolean(myJoinedMap[c.id] || c.creatorUid === myUid);
     if (filterKind === 'clubs') return cat.includes('club') || n.includes('club');
     if (filterKind === 'fans') return cat.includes('fan') || n.includes('fan');
     if (filterKind === 'tech') return cat.includes('tech') || cat.includes('study') || cat.includes('learn');
     return true;
   });
 
+  // Render Group Management Detail Workspace when a group is open
+  if (selectedGroup) {
+    const adminsCount = members.filter((m) => m.role === 'owner' || m.role === 'admin').length;
+    const pendingJoinRequests = joinRequests.filter((r) => r.status === 'pending');
+    const filteredMembers = members.filter((m) => {
+      if (memberRoleFilter === 'admins' && m.role === 'member') return false;
+      const q = memberSearch.trim().toLowerCase();
+      if (!q) return true;
+      const p = profilesMap[m.uid];
+      return (
+        (p?.displayName || '').toLowerCase().includes(q) ||
+        (p?.username || '').toLowerCase().includes(q) ||
+        m.role.toLowerCase().includes(q)
+      );
+    });
+
+    const myFriendUids = new Set(getFriendUids(myUid));
+    const candidateUsers = profilesList
+      .filter((p) => p.uid !== myUid && !members.some((m) => m.uid === p.uid))
+      .filter((p) => {
+        const q = inviteSearch.trim().toLowerCase();
+        if (!q) return true;
+        return p.displayName.toLowerCase().includes(q) || p.username.toLowerCase().includes(q);
+      })
+      .sort((a, b) => Number(myFriendUids.has(b.uid)) - Number(myFriendUids.has(a.uid)));
+
+    return (
+      <div className="max-w-4xl mx-auto w-full space-y-5">
+        <div className="flex items-center justify-between gap-3">
+          <button
+            type="button"
+            onClick={() => setSelectedGroupId(null)}
+            className="min-h-[40px] px-3.5 rounded-xl bg-zinc-100 dark:bg-[#131622] border border-zinc-200 dark:border-zinc-800 text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-zinc-200/70 dark:hover:bg-zinc-800"
+          >
+            <ArrowLeft className="w-4 h-4" /> All Groups
+          </button>
+          <button
+            type="button"
+            onClick={() => copyInviteLink(selectedGroup.id)}
+            className="min-h-[40px] px-3.5 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#131622] text-xs font-semibold inline-flex items-center gap-1.5 hover:border-purple-500/40"
+          >
+            <Link2 className="w-3.5 h-3.5 text-purple-600" /> Copy Invite Link
+          </button>
+        </div>
+
+        {/* Group Header Card */}
+        <div className="rounded-3xl bg-white dark:bg-[#131622] border border-zinc-200 dark:border-zinc-800 overflow-hidden">
+          <div className="h-28 sm:h-36 nexora-gradient relative">
+            {selectedGroup.photoURL && isSafeUrl(selectedGroup.photoURL) && (
+              <img
+                src={selectedGroup.photoURL}
+                alt={selectedGroup.name}
+                className="w-full h-full object-cover opacity-80"
+              />
+            )}
+          </div>
+          <div className="px-5 pb-5 sm:px-6">
+            <div className="-mt-10 mb-3 flex flex-wrap items-end justify-between gap-3 relative z-10">
+              <div className="w-20 h-20 rounded-2xl border-4 border-white dark:border-[#131622] bg-gradient-to-br from-purple-600 via-pink-500 to-orange-500 overflow-hidden flex items-center justify-center text-white font-display font-bold text-2xl shadow-md">
+                {selectedGroup.photoURL && isSafeUrl(selectedGroup.photoURL) ? (
+                  <img src={selectedGroup.photoURL} alt={selectedGroup.name} className="w-full h-full object-cover" />
+                ) : (
+                  selectedGroup.name.slice(0, 2).toUpperCase()
+                )}
+              </div>
+              <div className="flex flex-wrap items-center gap-2 pt-2">
+                {isMember ? (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => setAddMemberOpen(true)}
+                      className="min-h-[38px] px-3.5 rounded-xl nexora-gradient text-white text-xs font-semibold inline-flex items-center gap-1.5"
+                    >
+                      <UserPlus className="w-3.5 h-3.5" /> {isGroupManager ? 'Add / Invite' : 'Invite Friends'}
+                    </button>
+                    {myRole !== 'owner' && (
+                      <button
+                        type="button"
+                        onClick={() => handleLeaveGroup(selectedGroup)}
+                        className="min-h-[38px] px-3.5 rounded-xl border border-zinc-300 dark:border-zinc-700 text-xs font-semibold hover:border-red-500/40 hover:text-red-500"
+                      >
+                        Leave Group
+                      </button>
+                    )}
+                  </>
+                ) : selectedGroup.privacy === 'public' ? (
+                  <button
+                    type="button"
+                    onClick={() => handleJoinPublic(selectedGroup)}
+                    className="min-h-[38px] px-4 rounded-xl nexora-gradient text-white text-xs font-semibold inline-flex items-center gap-1.5"
+                  >
+                    <UserPlus className="w-3.5 h-3.5" /> Join Group
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => handleRequestJoin(selectedGroup)}
+                    className={`min-h-[38px] px-4 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 ${
+                      myJoinRequest?.status === 'pending'
+                        ? 'border border-zinc-300 dark:border-zinc-700 text-zinc-700 dark:text-zinc-200'
+                        : 'nexora-gradient text-white'
+                    }`}
+                  >
+                    {myJoinRequest?.status === 'pending' ? 'Request Sent (Cancel)' : 'Request to Join'}
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="space-y-1.5">
+              <div className="flex flex-wrap items-center gap-2">
+                <h1 className="font-display font-extrabold text-xl sm:text-2xl text-zinc-950 dark:text-white">
+                  {selectedGroup.name}
+                </h1>
+                <span className="text-xs font-semibold text-purple-600 dark:text-purple-400">
+                  {selectedGroup.category}
+                </span>
+              </div>
+              <p className="text-xs text-zinc-500 flex flex-wrap items-center gap-2">
+                <span className="inline-flex items-center gap-1 capitalize">
+                  {selectedGroup.privacy === 'private' ? <Lock className="w-3.5 h-3.5" /> : <Globe className="w-3.5 h-3.5" />}
+                  {selectedGroup.privacy} Group
+                </span>
+                <span>·</span>
+                <span className="tabular-nums font-semibold text-zinc-800 dark:text-zinc-200">
+                  {Math.max(selectedGroup.membersCount, members.length)} members
+                </span>
+                <span>·</span>
+                <span className="tabular-nums">{adminsCount} admin{adminsCount === 1 ? '' : 's'}</span>
+              </p>
+              {selectedGroup.description && (
+                <p className="text-sm text-zinc-700 dark:text-zinc-300 pt-1">{selectedGroup.description}</p>
+              )}
+              {selectedGroup.rules && (
+                <p className="text-xs text-zinc-500 pt-1">
+                  <strong>Rules:</strong> {selectedGroup.rules}
+                </p>
+              )}
+            </div>
+          </div>
+        </div>
+
+        {/* Group Management Navigation Tabs */}
+        <div className="flex items-center gap-1.5 p-1 rounded-2xl bg-zinc-100 dark:bg-[#131622] border border-zinc-200 dark:border-zinc-800 overflow-x-auto no-scrollbar">
+          <button
+            type="button"
+            onClick={() => setGroupTab('members')}
+            className={`px-4 py-2 rounded-xl text-xs font-semibold whitespace-nowrap inline-flex items-center gap-1.5 ${
+              groupTab === 'members'
+                ? 'bg-white dark:bg-zinc-800 text-zinc-950 dark:text-white shadow-xs'
+                : 'text-zinc-500'
+            }`}
+          >
+            <Users className="w-3.5 h-3.5" /> Members ({members.length})
+          </button>
+          {isGroupManager && (
+            <button
+              type="button"
+              onClick={() => setGroupTab('requests')}
+              className={`px-4 py-2 rounded-xl text-xs font-semibold whitespace-nowrap inline-flex items-center gap-1.5 ${
+                groupTab === 'requests'
+                  ? 'bg-white dark:bg-zinc-800 text-zinc-950 dark:text-white shadow-xs'
+                  : 'text-zinc-500'
+              }`}
+            >
+              <UserCheck className="w-3.5 h-3.5" /> Join Requests ({pendingJoinRequests.length})
+            </button>
+          )}
+          {isGroupManager && (
+            <button
+              type="button"
+              onClick={() => setGroupTab('settings')}
+              className={`px-4 py-2 rounded-xl text-xs font-semibold whitespace-nowrap inline-flex items-center gap-1.5 ${
+                groupTab === 'settings'
+                  ? 'bg-white dark:bg-zinc-800 text-zinc-950 dark:text-white shadow-xs'
+                  : 'text-zinc-500'
+              }`}
+            >
+              <SettingsIcon className="w-3.5 h-3.5" /> Group Settings
+            </button>
+          )}
+        </div>
+
+        {/* TAB 1: MEMBERS & ADMINS */}
+        {groupTab === 'members' && (
+          <div className="rounded-3xl bg-white dark:bg-[#131622] border border-zinc-200 dark:border-zinc-800 p-5 space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setMemberRoleFilter('all')}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-semibold ${
+                    memberRoleFilter === 'all' ? 'nexora-gradient text-white' : 'bg-zinc-100 dark:bg-zinc-900 text-zinc-600 dark:text-zinc-300'
+                  }`}
+                >
+                  All Members ({members.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setMemberRoleFilter('admins')}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-semibold ${
+                    memberRoleFilter === 'admins' ? 'nexora-gradient text-white' : 'bg-zinc-100 dark:bg-zinc-900 text-zinc-600 dark:text-zinc-300'
+                  }`}
+                >
+                  Group Admins ({adminsCount})
+                </button>
+              </div>
+              <div className="relative w-full sm:w-64">
+                <Search className="w-3.5 h-3.5 text-zinc-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  value={memberSearch}
+                  onChange={(e) => setMemberSearch(e.target.value)}
+                  placeholder="Search members..."
+                  className="w-full pl-9 pr-3 py-2 rounded-xl bg-zinc-100 dark:bg-zinc-900 text-xs focus:outline-none focus:ring-2 focus:ring-purple-500"
+                />
+              </div>
+            </div>
+
+            {filteredMembers.length === 0 ? (
+              <p className="text-xs text-zinc-500 text-center py-8">No members match your filter.</p>
+            ) : (
+              <div className="divide-y divide-zinc-100 dark:divide-zinc-800">
+                {filteredMembers.map((m) => {
+                  const mp = profilesMap[m.uid];
+                  const isOwnerRole = m.role === 'owner' || m.uid === selectedGroup.creatorUid;
+                  const isAdminRole = m.role === 'admin';
+                  return (
+                    <div key={m.uid} className="py-3 flex flex-wrap items-center justify-between gap-3">
+                      <button
+                        type="button"
+                        onClick={() => onOpenProfile?.(m.uid)}
+                        className="flex items-center gap-3 text-left min-w-0 hover:opacity-85"
+                      >
+                        <Avatar
+                          src={mp?.photoURL}
+                          name={mp?.displayName || 'Member'}
+                          size="md"
+                          showStatus
+                          isOnline={onlineUids.has(m.uid)}
+                        />
+                        <div className="min-w-0">
+                          <p className="text-sm font-semibold truncate flex items-center gap-1">
+                            {mp?.displayName || 'NEXORA Member'}
+                            {mp?.isVerified && <VerifiedBadge className="w-3.5 h-3.5" />}
+                          </p>
+                          <p className="text-xs text-zinc-500 truncate">
+                            @{mp?.username || m.uid.slice(0, 8)} ·{' '}
+                            <span
+                              className={`font-semibold capitalize ${
+                                isOwnerRole
+                                  ? 'text-orange-500'
+                                  : isAdminRole
+                                  ? 'text-purple-600 dark:text-purple-400'
+                                  : 'text-zinc-500'
+                              }`}
+                            >
+                              {isOwnerRole ? 'Group Owner' : isAdminRole ? 'Group Admin' : 'Member'}
+                            </span>
+                          </p>
+                        </div>
+                      </button>
+
+                      {isGroupManager && !isOwnerRole && m.uid !== myUid && (
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            disabled={busyUid === m.uid}
+                            onClick={() => handleToggleAdminRole(m)}
+                            className="px-3 py-1.5 rounded-xl border border-zinc-200 dark:border-zinc-700 text-xs font-semibold hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-50"
+                          >
+                            {isAdminRole ? 'Remove Admin' : 'Make Admin'}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busyUid === m.uid}
+                            onClick={() => handleRemoveMember(m.uid)}
+                            className="px-3 py-1.5 rounded-xl text-red-600 hover:bg-red-500/10 text-xs font-semibold inline-flex items-center gap-1 disabled:opacity-50"
+                          >
+                            <UserMinus className="w-3.5 h-3.5" /> Remove
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* TAB 2: JOIN REQUESTS (ADMIN/OWNER ONLY) */}
+        {groupTab === 'requests' && isGroupManager && (
+          <div className="rounded-3xl bg-white dark:bg-[#131622] border border-zinc-200 dark:border-zinc-800 p-5 space-y-3">
+            <h2 className="text-sm font-semibold">Pending Join Requests ({pendingJoinRequests.length})</h2>
+            {pendingJoinRequests.length === 0 ? (
+              <p className="text-xs text-zinc-500 text-center py-8">No pending join requests right now.</p>
+            ) : (
+              <div className="divide-y divide-zinc-100 dark:divide-zinc-800">
+                {pendingJoinRequests.map((req) => {
+                  const rp = profilesMap[req.uid];
+                  return (
+                    <div key={req.uid} className="py-3 flex flex-wrap items-center justify-between gap-3">
+                      <button
+                        type="button"
+                        onClick={() => onOpenProfile?.(req.uid)}
+                        className="flex items-center gap-3 text-left min-w-0"
+                      >
+                        <Avatar src={rp?.photoURL} name={rp?.displayName || req.displayName} size="md" />
+                        <div className="min-w-0">
+                          <p className="text-sm font-semibold truncate">{rp?.displayName || req.displayName || 'Member'}</p>
+                          <p className="text-xs text-zinc-500 truncate">
+                            @{rp?.username || req.uid.slice(0, 8)} · Requested {formatRelativeTime(req.createdAt)}
+                          </p>
+                        </div>
+                      </button>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          disabled={busyUid === req.uid}
+                          onClick={() => handleReviewJoinRequest(req, true)}
+                          className="px-3.5 py-1.5 rounded-xl nexora-gradient text-white text-xs font-semibold inline-flex items-center gap-1 disabled:opacity-50"
+                        >
+                          <Check className="w-3.5 h-3.5" /> Approve
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busyUid === req.uid}
+                          onClick={() => handleReviewJoinRequest(req, false)}
+                          className="px-3.5 py-1.5 rounded-xl border border-zinc-300 dark:border-zinc-700 text-xs font-semibold inline-flex items-center gap-1 disabled:opacity-50"
+                        >
+                          <X className="w-3.5 h-3.5" /> Reject
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* TAB 3: GROUP SETTINGS (ADMIN/OWNER ONLY) */}
+        {groupTab === 'settings' && isGroupManager && (
+          <div className="rounded-3xl bg-white dark:bg-[#131622] border border-zinc-200 dark:border-zinc-800 p-5 space-y-4">
+            <h2 className="text-sm font-semibold">Group Settings &amp; Controls</h2>
+
+            <div className="flex flex-wrap items-center gap-4">
+              <div className="w-16 h-16 rounded-2xl nexora-gradient overflow-hidden flex items-center justify-center text-white font-display font-bold text-lg shrink-0">
+                {editPhoto && isSafeUrl(editPhoto) ? (
+                  <img src={editPhoto} alt="Group" className="w-full h-full object-cover" />
+                ) : (
+                  (editName || selectedGroup.name).slice(0, 2).toUpperCase()
+                )}
+              </div>
+              <div className="space-y-1.5">
+                <label className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-zinc-100 dark:bg-zinc-900 hover:bg-zinc-200 dark:hover:bg-zinc-800 text-xs font-semibold cursor-pointer">
+                  {uploadingGroupPhoto ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Camera className="w-3.5 h-3.5" />}
+                  {uploadingGroupPhoto ? 'Uploading...' : 'Change Group Photo'}
+                  <input
+                    type="file"
+                    accept="image/*"
+                    className="hidden"
+                    onChange={(e) => {
+                      void handleUploadGroupPhoto(e.target.files, 'edit');
+                      e.target.value = '';
+                    }}
+                  />
+                </label>
+                <p className="text-[11px] text-zinc-500">Upload a custom photo for your group cover &amp; avatar.</p>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-sm">
+              <label className="block">
+                <span className="text-xs font-medium text-zinc-500">Group Name</span>
+                <input
+                  value={editName}
+                  onChange={(e) => setEditName(e.target.value.slice(0, 80))}
+                  className="mt-1 w-full px-3.5 py-2 rounded-xl bg-zinc-100 dark:bg-zinc-900 focus:outline-none"
+                />
+              </label>
+              <label className="block">
+                <span className="text-xs font-medium text-zinc-500">Group Privacy</span>
+                <select
+                  value={editPrivacy}
+                  onChange={(e) => setEditPrivacy(e.target.value as 'public' | 'private')}
+                  className="mt-1 w-full px-3.5 py-2 rounded-xl bg-zinc-100 dark:bg-zinc-900 font-semibold"
+                >
+                  <option value="public">Public (Anyone can join)</option>
+                  <option value="private">Private (Requires admin approval)</option>
+                </select>
+              </label>
+            </div>
+
+            <label className="block text-sm">
+              <span className="text-xs font-medium text-zinc-500">Category</span>
+              <input
+                value={editCategory}
+                onChange={(e) => setEditCategory(e.target.value.slice(0, 40))}
+                className="mt-1 w-full px-3.5 py-2 rounded-xl bg-zinc-100 dark:bg-zinc-900 focus:outline-none"
+              />
+            </label>
+
+            <label className="block text-sm">
+              <span className="text-xs font-medium text-zinc-500">Group Description</span>
+              <textarea
+                value={editDesc}
+                onChange={(e) => setEditDesc(e.target.value.slice(0, 500))}
+                rows={3}
+                className="mt-1 w-full px-3.5 py-2 rounded-xl bg-zinc-100 dark:bg-zinc-900 focus:outline-none resize-none"
+              />
+            </label>
+
+            <label className="block text-sm">
+              <span className="text-xs font-medium text-zinc-500">Group Rules</span>
+              <textarea
+                value={editRules}
+                onChange={(e) => setEditRules(e.target.value.slice(0, 1000))}
+                rows={2}
+                className="mt-1 w-full px-3.5 py-2 rounded-xl bg-zinc-100 dark:bg-zinc-900 focus:outline-none resize-none"
+              />
+            </label>
+
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-zinc-100 dark:border-zinc-800">
+              {!confirmDelete ? (
+                <button
+                  type="button"
+                  onClick={() => setConfirmDelete(true)}
+                  className="px-3.5 py-2 rounded-xl text-red-600 hover:bg-red-500/10 text-xs font-semibold inline-flex items-center gap-1.5"
+                >
+                  <Trash2 className="w-3.5 h-3.5" /> Delete Group
+                </button>
+              ) : (
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={handleDeleteGroup}
+                    className="px-3.5 py-2 rounded-xl bg-red-600 text-white text-xs font-semibold"
+                  >
+                    Confirm Delete Group
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDelete(false)}
+                    className="px-3 py-2 rounded-xl text-xs font-semibold text-zinc-500"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              )}
+
+              <button
+                type="button"
+                disabled={savingSettings}
+                onClick={handleSaveSettings}
+                className="px-5 py-2.5 rounded-xl nexora-gradient text-white text-xs font-semibold disabled:opacity-50"
+              >
+                {savingSettings ? 'Saving...' : 'Save Settings'}
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Add / Invite Members Modal */}
+        {addMemberOpen && (
+          <div onClick={() => setAddMemberOpen(false)} className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-md rounded-3xl bg-white dark:bg-[#131622] border border-zinc-200 dark:border-zinc-800 p-5 space-y-3"
+            >
+              <div className="flex items-center justify-between">
+                <h3 className="font-display font-bold text-base">
+                  {isGroupManager ? 'Add or Invite Members' : 'Invite Friends'}
+                </h3>
+                <button onClick={() => setAddMemberOpen(false)} className="p-1.5 rounded-lg hover:bg-zinc-100 dark:hover:bg-zinc-800">
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              <input
+                value={inviteSearch}
+                onChange={(e) => setInviteSearch(e.target.value)}
+                placeholder="Search users by name or @username..."
+                className="w-full px-3.5 py-2 rounded-xl bg-zinc-100 dark:bg-zinc-900 text-xs focus:outline-none"
+              />
+              <div className="max-h-64 overflow-y-auto space-y-2">
+                {candidateUsers.length === 0 ? (
+                  <p className="text-xs text-zinc-500 text-center py-6">No other users available to add.</p>
+                ) : (
+                  candidateUsers.slice(0, 30).map((p) => (
+                    <div key={p.uid} className="flex items-center justify-between gap-2 p-2 rounded-2xl bg-zinc-50 dark:bg-zinc-900/60">
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <Avatar src={p.photoURL} name={p.displayName} size="sm" />
+                        <div className="min-w-0">
+                          <p className="text-xs font-bold truncate">{p.displayName}</p>
+                          <p className="text-[11px] text-zinc-500 truncate">
+                            @{p.username} {myFriendUids.has(p.uid) ? '· Friend' : ''}
+                          </p>
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {isGroupManager && (
+                          <button
+                            type="button"
+                            disabled={busyUid === p.uid}
+                            onClick={() => handleAddMemberDirect(p.uid)}
+                            className="px-3 py-1.5 rounded-xl nexora-gradient text-white text-[11px] font-semibold disabled:opacity-50"
+                          >
+                            Add
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => handleInviteMember(p.uid)}
+                          className="px-2.5 py-1.5 rounded-xl border border-zinc-300 dark:border-zinc-700 text-[11px] font-semibold"
+                        >
+                          Invite
+                        </button>
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => copyInviteLink(selectedGroup.id)}
+                className="w-full py-2.5 rounded-xl border border-zinc-200 dark:border-zinc-700 text-xs font-semibold inline-flex items-center justify-center gap-1.5"
+              >
+                <Link2 className="w-3.5 h-3.5 text-purple-600" /> Copy Group Invite Link
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  }
+
   return (
     <div className="max-w-4xl mx-auto w-full space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="font-display font-bold text-2xl">NEXORA Communities &amp; Social Clubs</h1>
-          <p className="text-xs text-zinc-500">Social clubs, creator fan hubs &amp; interest communities separate from personal friendships</p>
+          <h1 className="font-display font-bold text-2xl">NEXORA Groups &amp; Communities</h1>
+          <p className="text-xs text-zinc-500">Create groups, manage members &amp; admins, approve requests &amp; share invites</p>
         </div>
         <button
           onClick={() => setCreateOpen(true)}
           className="px-4 py-2.5 rounded-xl nexora-gradient text-white text-xs font-semibold inline-flex items-center gap-1.5"
         >
-          <Plus className="w-4 h-4" /> Create Club / Community
+          <Plus className="w-4 h-4" /> Create Group
         </button>
       </div>
 
-      <div className="flex flex-wrap gap-2">
-        {(
-          [
-            ['all', 'All Spaces'],
-            ['clubs', 'Social Clubs'],
-            ['fans', 'Creator Fan Clubs'],
-            ['tech', 'Study & Tech'],
-          ] as const
-        ).map(([id, label]) => (
-          <button
-            key={id}
-            type="button"
-            onClick={() => setFilterKind(id)}
-            className={`px-3.5 py-1.5 rounded-xl text-xs font-semibold ${
-              filterKind === id ? 'nexora-gradient text-white' : 'bg-zinc-100 dark:bg-zinc-900 text-zinc-600 dark:text-zinc-300'
-            }`}
-          >
-            {label}
-          </button>
-        ))}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div className="flex flex-wrap gap-1.5">
+          {(
+            [
+              ['all', 'All Groups'],
+              ['mine', 'My Groups'],
+              ['clubs', 'Social Clubs'],
+              ['fans', 'Fan Clubs'],
+              ['tech', 'Study & Tech'],
+            ] as const
+          ).map(([id, label]) => (
+            <button
+              key={id}
+              type="button"
+              onClick={() => setFilterKind(id)}
+              className={`px-3.5 py-1.5 rounded-xl text-xs font-semibold ${
+                filterKind === id ? 'nexora-gradient text-white' : 'bg-zinc-100 dark:bg-zinc-900 text-zinc-600 dark:text-zinc-300'
+              }`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+
+        <div className="relative w-full sm:w-64">
+          <Search className="w-3.5 h-3.5 text-zinc-400 absolute left-3 top-1/2 -translate-y-1/2" />
+          <input
+            value={groupSearch}
+            onChange={(e) => setGroupSearch(e.target.value)}
+            placeholder="Search groups..."
+            className="w-full pl-9 pr-3 py-2 rounded-xl bg-white dark:bg-[#131622] border border-zinc-200 dark:border-zinc-800 text-xs focus:outline-none focus:ring-2 focus:ring-purple-500"
+          />
+        </div>
       </div>
 
       {visibleCommunities.length === 0 ? (
         <div className="rounded-3xl bg-zinc-50 dark:bg-[#131622] border border-zinc-200 dark:border-zinc-800 py-16 text-center px-6">
           <Users className="w-9 h-9 mx-auto text-zinc-400 mb-2" />
-          <p className="font-display font-bold text-base">No communities match this filter yet</p>
-          <p className="text-xs text-zinc-500 mt-1">Start a Social Club, Creator Fan Club, or interest hub with custom rules.</p>
+          <p className="font-display font-bold text-base">No groups match this filter yet</p>
+          <p className="text-xs text-zinc-500 mt-1">Create a group with custom photo, privacy, admins, and invite link.</p>
         </div>
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           {visibleCommunities.map((c) => {
-            const joined = joinedIds.has(c.id) || c.creatorUid === myUid;
+            const role = myJoinedMap[c.id] || (c.creatorUid === myUid ? 'owner' : null);
             return (
-              <div key={c.id} className="rounded-2xl bg-white dark:bg-[#131622] border border-zinc-200 dark:border-zinc-800 p-5 flex flex-col justify-between gap-3">
-                <div>
-                  <p className="text-xs text-zinc-500 capitalize">
-                    {c.category} · {c.privacy} · <span className="tabular-nums">{c.membersCount} members</span>
-                  </p>
-                  <h3 className="font-display font-bold text-lg mt-1">{c.name}</h3>
-                  <p className="text-sm text-zinc-600 dark:text-zinc-400 mt-1">{c.description}</p>
-                  {c.rules && <p className="text-xs text-zinc-500 mt-2">Rules: {c.rules}</p>}
+              <div
+                key={c.id}
+                onClick={() => {
+                  setSelectedGroupId(c.id);
+                  setGroupTab('members');
+                }}
+                className="cursor-pointer rounded-2xl bg-white dark:bg-[#131622] border border-zinc-200 dark:border-zinc-800 hover:border-purple-500/40 p-5 flex flex-col justify-between gap-3 transition-colors"
+              >
+                <div className="flex items-start gap-3">
+                  <div className="w-12 h-12 rounded-2xl nexora-gradient shrink-0 overflow-hidden flex items-center justify-center text-white font-display font-bold text-sm">
+                    {c.photoURL && isSafeUrl(c.photoURL) ? (
+                      <img src={c.photoURL} alt={c.name} className="w-full h-full object-cover" />
+                    ) : (
+                      c.name.slice(0, 2).toUpperCase()
+                    )}
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <p className="text-[11px] text-zinc-500 capitalize truncate">
+                      {c.category} · {c.privacy} · <span className="tabular-nums">{c.membersCount} members</span>
+                    </p>
+                    <h3 className="font-display font-bold text-base mt-0.5 truncate">{c.name}</h3>
+                    <p className="text-xs text-zinc-600 dark:text-zinc-400 mt-1 line-clamp-2">{c.description}</p>
+                  </div>
                 </div>
-                {c.creatorUid !== myUid && (
-                  <button
-                    onClick={() => toggleJoin(c)}
-                    className={`w-fit px-4 py-2 rounded-xl text-xs font-semibold ${
-                      joined ? 'border border-zinc-300 dark:border-zinc-700' : 'nexora-gradient text-white'
-                    }`}
-                  >
-                    {joined ? 'Leave Community' : 'Join Community'}
-                  </button>
-                )}
+                <div className="flex items-center justify-between gap-2 pt-2 border-t border-zinc-100 dark:border-zinc-800">
+                  <span className="text-[11px] font-semibold text-purple-600 dark:text-purple-400">
+                    {role === 'owner'
+                      ? 'Owner · Manage Group'
+                      : role === 'admin'
+                      ? 'Admin · Manage Group'
+                      : role === 'member'
+                      ? 'Member · View Group'
+                      : c.privacy === 'private'
+                      ? 'Private · Tap to Request'
+                      : 'Public · Tap to Join'}
+                  </span>
+                  <ArrowUpRight className="w-4 h-4 text-zinc-400" />
+                </div>
               </div>
             );
           })}
@@ -540,10 +1550,32 @@ export function CommunitiesView() {
 
       {createOpen && (
         <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="w-full max-w-md rounded-3xl bg-white dark:bg-[#131622] border border-zinc-200 dark:border-zinc-800 p-6 space-y-3">
+          <div className="w-full max-w-md rounded-3xl bg-white dark:bg-[#131622] border border-zinc-200 dark:border-zinc-800 p-6 space-y-3 max-h-[90vh] overflow-y-auto">
             <div className="flex items-center justify-between">
-              <h3 className="font-display font-bold text-lg">New Community or Club</h3>
+              <h3 className="font-display font-bold text-lg">Create New Group</h3>
               <button onClick={() => setCreateOpen(false)}><X className="w-4 h-4" /></button>
+            </div>
+            <div className="flex items-center gap-3">
+              <div className="w-12 h-12 rounded-2xl nexora-gradient overflow-hidden flex items-center justify-center text-white font-bold shrink-0">
+                {createPhotoUrl && isSafeUrl(createPhotoUrl) ? (
+                  <img src={createPhotoUrl} alt="Group" className="w-full h-full object-cover" />
+                ) : (
+                  <Users className="w-5 h-5" />
+                )}
+              </div>
+              <label className="px-3 py-1.5 rounded-xl bg-zinc-100 dark:bg-zinc-900 text-xs font-semibold cursor-pointer inline-flex items-center gap-1.5">
+                {uploadingCreatePhoto ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Camera className="w-3.5 h-3.5" />}
+                {uploadingCreatePhoto ? 'Uploading...' : 'Group Photo (Optional)'}
+                <input
+                  type="file"
+                  accept="image/*"
+                  className="hidden"
+                  onChange={(e) => {
+                    void handleUploadGroupPhoto(e.target.files, 'create');
+                    e.target.value = '';
+                  }}
+                />
+              </label>
             </div>
             <div className="flex flex-wrap gap-1.5">
               {['Social Club', 'Creator Fan Club', 'Study & Tech', 'Music & Arts', 'Local Meetup'].map((preset) => (
@@ -559,8 +1591,8 @@ export function CommunitiesView() {
                 </button>
               ))}
             </div>
-            <input value={name} onChange={(e) => setName(e.target.value)} placeholder="Community or club name" className="w-full px-3.5 py-2.5 rounded-xl bg-zinc-100 dark:bg-zinc-900 text-sm" />
-            <textarea value={description} onChange={(e) => setDescription(e.target.value)} rows={3} placeholder="Description" className="w-full px-3.5 py-2.5 rounded-xl bg-zinc-100 dark:bg-zinc-900 text-sm" />
+            <input value={name} onChange={(e) => setName(e.target.value)} placeholder="Group name" className="w-full px-3.5 py-2.5 rounded-xl bg-zinc-100 dark:bg-zinc-900 text-sm" />
+            <textarea value={description} onChange={(e) => setDescription(e.target.value)} rows={3} placeholder="Group description" className="w-full px-3.5 py-2.5 rounded-xl bg-zinc-100 dark:bg-zinc-900 text-sm" />
             <div className="flex gap-2">
               <input value={category} onChange={(e) => setCategory(e.target.value)} placeholder="Category" className="flex-1 px-3 py-2 rounded-xl bg-zinc-100 dark:bg-zinc-900 text-xs" />
               <select value={privacy} onChange={(e) => setPrivacy(e.target.value as 'public' | 'private')} className="px-3 py-2 rounded-xl bg-zinc-100 dark:bg-zinc-900 text-xs font-semibold">
@@ -568,9 +1600,9 @@ export function CommunitiesView() {
                 <option value="private">Private</option>
               </select>
             </div>
-            <textarea value={rules} onChange={(e) => setRules(e.target.value)} rows={2} placeholder="Community rules (optional)" className="w-full px-3.5 py-2 rounded-xl bg-zinc-100 dark:bg-zinc-900 text-xs" />
+            <textarea value={rules} onChange={(e) => setRules(e.target.value)} rows={2} placeholder="Group rules (optional)" className="w-full px-3.5 py-2.5 rounded-xl bg-zinc-100 dark:bg-zinc-900 text-xs" />
             <button onClick={handleCreate} className="w-full py-2.5 rounded-xl nexora-gradient text-white text-sm font-semibold">
-              Create
+              Create Group
             </button>
           </div>
         </div>
@@ -840,10 +1872,10 @@ export function CreatorStudioView() {
 /* ===================== ENTERTAINMENT HUB ===================== */
 export function EntertainmentView({
   onOpenMusic,
-  onOpenGimini,
+  onOpenChatGpt,
 }: {
   onOpenMusic: () => void;
-  onOpenGimini: () => void;
+  onOpenChatGpt: () => void;
 }) {
   const [tab, setTab] = useState<'hub' | 'games' | 'music_challenge' | 'talent'>('hub');
   const [quizScore, setQuizScore] = useState<number | null>(null);
@@ -852,7 +1884,7 @@ export function EntertainmentView({
   const questions = [
     {
       q: 'Who is the Founder of NEXORA?',
-      opts: ['Santosh Timilsaina', 'Alex Mercer', 'Rohan Sharma', 'Liam Chen'],
+      opts: ['Santosh Timilsena', 'Alex Mercer', 'Rohan Sharma', 'Liam Chen'],
       ans: 0,
     },
     {
@@ -910,12 +1942,12 @@ export function EntertainmentView({
               <p className="text-xs text-zinc-500 mt-1">Stream licensed 30-second previews from the centralized Music Library.</p>
             </button>
             <button
-              onClick={onOpenGimini}
+              onClick={onOpenChatGpt}
               className="text-left rounded-2xl bg-white dark:bg-[#131622] border border-zinc-200 dark:border-zinc-800 p-5 hover:border-pink-500/50 transition-colors"
             >
               <Sparkles className="w-6 h-6 text-pink-500 mb-3" />
-              <h3 className="font-display font-bold text-base">Google Gemini</h3>
-              <p className="text-xs text-zinc-500 mt-1">Chat, generate captions, hashtags &amp; translations with Google Gemini.</p>
+              <h3 className="font-display font-bold text-base">Ask ChatGPT</h3>
+              <p className="text-xs text-zinc-500 mt-1">Chat, generate captions, study help &amp; 50+ language translations with OpenAI ChatGPT.</p>
             </button>
             <button
               onClick={() => setTab('talent')}
@@ -1321,8 +2353,17 @@ export function SettingsView() {
             <p className="text-xs text-zinc-500">Who can start a new chat with you</p>
           </div>
           <select
-            value={myPrivate?.messagePrivacy || 'everyone'}
-            onChange={(e) => updateSetting({ messagePrivacy: e.target.value })}
+            value={myProfile?.messagePrivacy || myPrivate?.messagePrivacy || 'everyone'}
+            onChange={(e) => {
+              const val = e.target.value === 'friends' ? 'friends' : 'everyone';
+              void updateSetting({ messagePrivacy: val });
+              if (myUid) {
+                updateDoc(doc(db, 'profiles', myUid), {
+                  messagePrivacy: val,
+                  updatedAt: serverTimestamp(),
+                }).catch(() => {});
+              }
+            }}
             className="px-3 py-1.5 rounded-xl bg-zinc-100 dark:bg-zinc-900 text-xs font-semibold"
           >
             <option value="everyone">Everyone</option>

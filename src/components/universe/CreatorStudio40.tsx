@@ -24,7 +24,7 @@ import {
   where,
 } from 'firebase/firestore';
 import { db, formatRelativeTime, handleFirestoreError, isSafeUrl, OperationType } from '../../lib/firebase';
-import { callNexoraGimini, uploadMediaFiles } from '../../lib/api';
+import { callNexoraChatGpt, uploadMediaFiles } from '../../lib/api';
 import { useNexora } from '../../context/NexoraContext';
 import { Avatar, VerifiedBadge } from '../Avatar';
 
@@ -255,14 +255,14 @@ export function CreatorStudio40Suite({
     try {
       const prompt = `Generate punchy graphic design copy for a ${aspect === 'poster' ? '1:1 social poster' : '16:9 video thumbnail'} about "${q}".
 Reply ONLY with valid JSON: {"badge":"2-word tag","headline":"3 to 6 punchy words","subtitle":"short engaging tagline max 12 words"}`;
-      const res = await callNexoraGimini({ mode: 'write', prompt });
+      const res = await callNexoraChatGpt({ mode: 'write', prompt });
       const match = res.text.match(/\{[\s\S]*\}/);
       if (match) {
         const parsed = JSON.parse(match[0]) as { badge?: string; headline?: string; subtitle?: string };
         if (parsed.badge) setBadgeText(parsed.badge.slice(0, 24));
         if (parsed.headline) setHeadline(parsed.headline.slice(0, 80));
         if (parsed.subtitle) setSubtext(parsed.subtitle.slice(0, 120));
-        showToast('Gemini updated your poster & thumbnail copy!', 'success');
+        showToast('ChatGPT updated your poster & thumbnail copy!', 'success');
       } else {
         setHeadline(res.text.slice(0, 70));
       }
@@ -515,7 +515,7 @@ Reply ONLY with valid JSON: {"badge":"2-word tag","headline":"3 to 6 punchy word
             </div>
 
             <div className="space-y-2">
-              <label className="text-[11px] font-semibold text-zinc-500">Gemini Topic Idea</label>
+              <label className="text-[11px] font-semibold text-zinc-500">ChatGPT Topic Idea</label>
               <div className="flex gap-2">
                 <input
                   type="text"
@@ -531,7 +531,7 @@ Reply ONLY with valid JSON: {"badge":"2-word tag","headline":"3 to 6 punchy word
                   className="min-h-[38px] px-3 rounded-xl nexora-gradient text-white text-xs font-semibold inline-flex items-center gap-1 disabled:opacity-50"
                 >
                   {aiPosterBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Wand2 className="w-3.5 h-3.5" />}
-                  Gemini Copy
+                  ChatGPT Copy
                 </button>
               </div>
             </div>

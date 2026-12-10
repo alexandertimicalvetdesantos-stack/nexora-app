@@ -1,4 +1,4 @@
-export type MainTab = 'home' | 'reels' | 'message' | 'friends' | 'profile';
+export type MainTab = 'home' | 'reels' | 'message' | 'explore' | 'profile';
 
 export type SecondaryView =
   | null
@@ -6,7 +6,7 @@ export type SecondaryView =
   | 'global_explore'
   | 'explore'
   | 'notifications'
-  | 'gimini'
+  | 'chatgpt'
   | 'music'
   | 'communities'
   | 'events'
@@ -64,6 +64,7 @@ export interface Profile {
   visibility?: 'public' | 'friends' | 'private';
   friendsListPrivacy?: 'public' | 'friends' | 'private';
   activityVisibility?: 'public' | 'friends' | 'private';
+  messagePrivacy?: 'everyone' | 'friends';
   pinnedPostId?: string;
   featuredPostIds?: string[];
   highlights?: StoryHighlight[];
@@ -242,7 +243,9 @@ export interface ConversationDoc {
   id: string;
   isGroup: boolean;
   title?: string;
+  photoURL?: string;
   members: string[];
+  admins?: string[];
   createdBy: string;
   lastMessageText?: string;
   lastMessageSenderUid?: string;
@@ -285,6 +288,7 @@ export interface MessageDoc {
   createdAt?: unknown;
   updatedAt?: unknown;
   _localState?: 'sending' | 'failed';
+  _errorText?: string;
 }
 
 export interface CallLogDoc {
@@ -318,10 +322,28 @@ export interface CommunityDoc {
   description: string;
   category: string;
   privacy: 'public' | 'private';
+  photoURL?: string;
   rules?: string;
   creatorUid: string;
   membersCount: number;
   createdAt?: unknown;
+}
+
+export interface CommunityMemberDoc {
+  id: string;
+  uid: string;
+  role: 'owner' | 'admin' | 'member';
+  joinedAt?: unknown;
+}
+
+export interface CommunityJoinRequestDoc {
+  id: string;
+  uid: string;
+  displayName?: string;
+  message?: string;
+  status: 'pending' | 'approved' | 'rejected' | 'cancelled';
+  createdAt?: unknown;
+  updatedAt?: unknown;
 }
 
 export interface EventDoc {
@@ -364,12 +386,12 @@ export interface MusicFavoriteDoc {
 export const ADMIN_EMAIL = 'alexandertimicalvetdesantos@gmail.com';
 export const FOUNDER_INFO = {
   question: 'Who is the founder of NEXORA?',
-  name: 'Santosh Timilsaina',
+  name: 'Santosh Timilsena',
   born: 'Achham, Nepal',
-  from: 'Achham, Nepal',
-  interesting: 'Web Developer, App Developer and More',
+  from: 'Achham',
+  country: 'Nepal',
+  interests: 'AI App Developer, Web Developer',
   position: 'Founder of NEXORA',
-  description: 'Good Boy Santosh Young',
 };
-export const APP_ICON_URL = '/src/assets/images/nexora_app_icon_1796646371238.jpg';
-export const SPLASH_BG_URL = '/src/assets/images/nexora_splash_backdrop_1796646372248.jpg';
+export const APP_ICON_URL = '/nexora-logo.jpg';
+export const SPLASH_BG_URL = '/nexora-splash.jpg';

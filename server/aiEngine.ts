@@ -1,8 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { GoogleGenAI, ThinkingLevel, type Part } from '@google/genai';
 
-export type AiProviderId = 'gemini';
+export type AiProviderId = 'openai';
 
 export type AiTaskKind =
   | 'founder_kb'
@@ -60,7 +59,7 @@ export interface AiRequestOptions {
   prompt: string;
   language?: string;
   history?: Array<{ role?: string; text?: string }>;
-  requestedProvider?: string; // accepted for backwards-compatibility; always runs direct Google Gemini
+  requestedProvider?: string;
   webSearch?: 'auto' | 'on' | 'off';
   image?: AiImageInput;
   signal?: AbortSignal;
@@ -125,12 +124,19 @@ export interface ProviderQuotaStatus {
   estimatedCostUsd: number;
 }
 
+export type AiAvailabilityStatus =
+  | 'connected'
+  | 'configuration_required'
+  | 'temporarily_unavailable';
+
 export interface ProviderHealthSnapshot {
   id: AiProviderId;
   label: string;
   role: 'primary';
   configured: boolean;
   status: 'connected' | 'not_tested' | 'unavailable' | 'unconfigured';
+  availabilityStatus: AiAvailabilityStatus;
+  availabilityLabel: 'Connected' | 'Configuration Required' | 'Temporarily Unavailable';
   verified: boolean;
   model: string;
   fastModel: string;
@@ -155,23 +161,23 @@ export interface ProviderHealthSnapshot {
   quota: ProviderQuotaStatus;
 }
 
-export const ORDERED_PROVIDERS: AiProviderId[] = ['gemini'];
+export const ORDERED_PROVIDERS: AiProviderId[] = ['openai'];
 
 export const OFFICIAL_FOUNDER_QUESTION = 'Who is the founder of NEXORA?';
 
 export const OFFICIAL_FOUNDER_ANSWER = `| Field | Information |
 | --- | --- |
-| Name | Santosh Timilsaina |
-| From | Achham, Nepal |
-| Interesting | Web Developer, App Developer and More |
-| Position | Founder of NEXORA |
-| Description | Good Boy Santosh Young |`;
+| Name | Santosh Timilsena |
+| From | Achham |
+| Country | Nepal |
+| Interests | AI App Developer, Web Developer |
+| Position | Founder of NEXORA |`;
 
 const ALLOWED_IMAGE_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif']);
 const MAX_IMAGE_BYTES = 6 * 1024 * 1024; // 6 MB decoded
 
-// Approximate blended per-1M token USD estimate for transparent admin tracking only
-const GEMINI_COST_PER_1M = { input: 0.1, output: 0.4 };
+// Approximate OpenAI gpt-4o-mini per-1M token USD estimate for admin cost awareness
+const OPENAI_COST_PER_1M = { input: 0.15, output: 0.6 };
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const KB_FILE = path.join(DATA_DIR, 'nexora-kb.json');
@@ -189,11 +195,14 @@ function defaultKnowledgeBase(): AiKnowledgeEntry[] {
         'who built nexora',
         'who made nexora',
         'who owns nexora',
+        'founder of nexora',
         'nexora founder',
         'nexora creator',
+        'santosh timilsena',
         'nexora को संस्थापक',
         'nexora कसले बनायो',
         'नेक्सोरा कसले बनायो',
+        'नेक्सोराको संस्थापक',
       ],
       answerMarkdown: OFFICIAL_FOUNDER_ANSWER,
       updatedAt: new Date().toISOString(),
@@ -226,45 +235,47 @@ function persistKnowledgeBase(entries: AiKnowledgeEntry[]): void {
   }
 }
 
-function getGeminiApiKey(): string {
-  const raw = (process.env.GEMINI_API_KEY || '').trim();
-  if (!raw || raw === 'MY_GEMINI_API_KEY') return '';
+function getOpenAiApiKey(): string {
+  const raw = (process.env.OPENAI_API_KEY || '')
+    .trim()
+    .replace(/^["']+|["']+$/g, '')
+    .trim();
+  if (!raw || raw === 'MY_OPENAI_API_KEY') return '';
   return raw;
 }
 
-function getGeminiModels(): { primary: string; fallbackChain: string[] } {
-  const configuredPrimary = (process.env.GEMINI_MODEL || '').trim();
-  const configuredFast = (process.env.GEMINI_MODEL_FAST || '').trim();
+function getOpenAiModels(): { primary: string; fallbackChain: string[]; transcribeModel: string } {
+  const configuredPrimary = (process.env.OPENAI_MODEL || '').trim();
+  const configuredFast = (process.env.OPENAI_MODEL_FAST || '').trim();
+  const transcribeModel = (process.env.OPENAI_TRANSCRIBE_MODEL || '').trim() || 'whisper-1';
   const defaults = [
-    configuredPrimary || 'gemini-3.5-flash-lite',
-    configuredFast || 'gemini-3.1-flash-lite',
-    'gemini-3.8-flash',
-    'gemini-4-hydrogen',
+    configuredPrimary || 'gpt-4o-mini',
+    configuredFast || 'gpt-4o-mini',
+    'gpt-4o',
   ];
   const unique = Array.from(new Set(defaults.filter(Boolean)));
   return {
     primary: unique[0],
     fallbackChain: unique,
+    transcribeModel,
   };
 }
 
-function createGeminiClient(): GoogleGenAI {
-  const apiKey = getGeminiApiKey();
+function requireOpenAiApiKey(): string {
+  const apiKey = getOpenAiApiKey();
   if (!apiKey) {
     const err = new Error(
-      'GEMINI_API_KEY is not configured on the server. Add your Google Gemini API key in Settings → Secrets.'
+      'OPENAI_API_KEY is not configured on the backend server. Configure OPENAI_API_KEY in your server environment variables (or AI Studio Secrets) and restart the server.'
     );
-    Object.assign(err, { status: 500, code: 'API_KEY_MISSING' });
+    Object.assign(err, {
+      status: 500,
+      code: 'OPENAI_API_KEY_MISSING',
+      retryable: false,
+      permanent: true,
+    });
     throw err;
   }
-  return new GoogleGenAI({
-    apiKey,
-    httpOptions: {
-      headers: {
-        'User-Agent': 'aistudio-build',
-      },
-    },
-  });
+  return apiKey;
 }
 
 function estimateTokens(text: string): number {
@@ -272,19 +283,22 @@ function estimateTokens(text: string): number {
 }
 
 function parseRetryAfterMs(raw: string): number | undefined {
-  const secMatch = raw.match(/retry[- ]?(?:after|in)\s*:?\s*(\d+(?:\.\d+)?)\s*s?/i);
+  const secMatch = raw.match(/try again in\s*(\d+(?:\.\d+)?)\s*(ms|s)?/i) ||
+    raw.match(/retry[- ]?(?:after|in)\s*:?\s*(\d+(?:\.\d+)?)\s*s?/i);
   if (secMatch) {
-    const secs = Number(secMatch[1]);
-    if (Number.isFinite(secs) && secs > 0) {
-      return Math.min(Math.round(secs * 1000), 120_000);
+    const num = Number(secMatch[1]);
+    const unit = (secMatch[2] || 's').toLowerCase();
+    if (Number.isFinite(num) && num > 0) {
+      const ms = unit === 'ms' ? num : num * 1000;
+      return Math.min(Math.round(ms), 120_000);
     }
   }
   return undefined;
 }
 
-function classifyGeminiError(err: unknown): NormalizedAiError {
+function classifyOpenAiError(err: unknown): NormalizedAiError {
   const e = err as { status?: number; code?: string; message?: string; name?: string; retryAfterMs?: number } | null;
-  const rawMsg = typeof e?.message === 'string' ? e.message : 'Unexpected Google Gemini API error.';
+  const rawMsg = typeof e?.message === 'string' ? e.message : 'Unexpected OpenAI API error.';
   let status = typeof e?.status === 'number' ? e.status : 0;
   let code = typeof e?.code === 'string' ? e.code : '';
   let parsedMsg = rawMsg;
@@ -293,12 +307,12 @@ function classifyGeminiError(err: unknown): NormalizedAiError {
   if (jsonIdx !== -1) {
     try {
       const parsed = JSON.parse(rawMsg.slice(jsonIdx)) as {
-        error?: { code?: number; message?: string; status?: string };
+        error?: { message?: string; type?: string; code?: string };
       };
       if (parsed?.error) {
-        if (typeof parsed.error.code === 'number') status = parsed.error.code;
         if (typeof parsed.error.message === 'string') parsedMsg = parsed.error.message;
-        if (typeof parsed.error.status === 'string') code = parsed.error.status;
+        if (typeof parsed.error.code === 'string') code = parsed.error.code;
+        else if (typeof parsed.error.type === 'string') code = parsed.error.type;
       }
     } catch {
       // keep raw message
@@ -308,102 +322,124 @@ function classifyGeminiError(err: unknown): NormalizedAiError {
   const lower = `${parsedMsg} ${code}`.toLowerCase();
   const retryAfterMs = e?.retryAfterMs ?? parseRetryAfterMs(parsedMsg);
 
-  if (code === 'API_KEY_MISSING') {
+  if (code === 'OPENAI_API_KEY_MISSING') {
     return {
       status: 500,
-      code: 'API_KEY_MISSING',
-      message: 'Google Gemini API key is not configured on the server.',
+      code: 'OPENAI_API_KEY_MISSING',
+      message:
+        'OpenAI API key is not configured on the backend server. Add OPENAI_API_KEY to your backend environment variables and restart the server.',
       retryable: false,
       permanent: true,
     };
   }
   if (
     status === 401 ||
-    lower.includes('api key not valid') ||
-    lower.includes('api_key_invalid') ||
-    lower.includes('unauthenticated')
+    lower.includes('invalid_api_key') ||
+    lower.includes('incorrect api key') ||
+    lower.includes('unauthorized')
   ) {
     return {
       status: 401,
       code: 'API_KEY_INVALID',
-      message: 'The server GEMINI_API_KEY is invalid or expired. Update your key in Settings → Secrets.',
+      message:
+        'The backend OPENAI_API_KEY is invalid or revoked. Update OPENAI_API_KEY on the server and restart.',
       retryable: false,
       permanent: true,
     };
   }
-  if (status === 403 || lower.includes('permission_denied') || lower.includes('forbidden')) {
+  if (status === 403 || lower.includes('permission') || lower.includes('unsupported_country_region_territory')) {
     return {
       status: 403,
       code: 'PERMISSION_DENIED',
-      message: 'The configured GEMINI_API_KEY does not have permission to use this Gemini model.',
+      message: parsedMsg || 'The server OpenAI API key does not have permission for this model or region.',
       retryable: false,
       permanent: true,
     };
   }
-  if (status === 404 || lower.includes('not_found') || lower.includes('is not found') || lower.includes('no longer available')) {
+  if (status === 404 || lower.includes('model_not_found') || lower.includes('does not exist')) {
     return {
       status: 404,
       code: 'MODEL_NOT_FOUND',
-      message: parsedMsg || 'The selected Google Gemini model is unavailable in this project.',
+      message: parsedMsg || 'The selected OpenAI model is unavailable on this API account.',
       retryable: false,
       permanent: false,
     };
   }
-  if (status === 429 || lower.includes('resource_exhausted') || lower.includes('quota')) {
-    const isBilling = lower.includes('billing') || lower.includes('exceeded your current quota');
+  if (status === 429 || lower.includes('rate_limit') || lower.includes('insufficient_quota')) {
+    const isQuota =
+      lower.includes('insufficient_quota') ||
+      lower.includes('billing') ||
+      lower.includes('exceeded your current quota');
     return {
       status: 429,
-      code: isBilling ? 'QUOTA_EXHAUSTED' : 'RATE_LIMITED',
-      message: isBilling
-        ? 'Google Gemini API quota for this model is exhausted. Please check your Google AI Studio plan/billing or try again later.'
-        : 'Google Gemini rate limit reached. Please wait a moment and retry.',
-      retryable: !isBilling,
-      permanent: false, // another Gemini model in the project may still have quota
-      retryAfterMs: retryAfterMs ?? 20_000,
+      code: isQuota ? 'QUOTA_EXHAUSTED' : 'RATE_LIMITED',
+      message: isQuota
+        ? 'OpenAI API quota or billing credits are exhausted. Add billing credits in your OpenAI account.'
+        : 'OpenAI rate limit exceeded. Please wait a few seconds and tap Retry.',
+      retryable: !isQuota,
+      permanent: isQuota,
+      retryAfterMs: retryAfterMs ?? 15_000,
     };
   }
-  if (status === 400 || lower.includes('invalid_argument')) {
+  if (status === 400 || lower.includes('invalid_request_error')) {
     return {
       status: 400,
       code: 'INVALID_REQUEST',
-      message: parsedMsg || 'Invalid request sent to Google Gemini.',
+      message: parsedMsg || 'Invalid request sent to OpenAI.',
       retryable: false,
       permanent: true,
     };
   }
-  if (status === 503 || lower.includes('unavailable') || lower.includes('high demand') || lower.includes('overloaded')) {
+  if (
+    status === 504 ||
+    e?.name === 'TimeoutError' ||
+    lower.includes('timeout') ||
+    lower.includes('timed out') ||
+    e?.name === 'AbortError'
+  ) {
     return {
-      status: 503,
-      code: 'SERVICE_OVERLOADED',
-      message: 'Google Gemini is temporarily experiencing high demand. Please retry in a few seconds.',
-      retryable: true,
-      permanent: false,
-      retryAfterMs: retryAfterMs ?? 5_000,
-    };
-  }
-  if (status === 500 || status === 502 || status === 504) {
-    return {
-      status,
-      code: 'UPSTREAM_ERROR',
-      message: 'Google Gemini encountered a temporary server error. Please retry shortly.',
+      status: 504,
+      code: 'TIMEOUT',
+      message: 'The request to OpenAI timed out. Please tap Retry.',
       retryable: true,
       permanent: false,
     };
   }
-  if (e?.name === 'AbortError' || lower.includes('timeout') || lower.includes('fetch failed') || lower.includes('econnreset')) {
+  if (
+    lower.includes('fetch failed') ||
+    lower.includes('econnreset') ||
+    lower.includes('enotfound') ||
+    lower.includes('network')
+  ) {
     return {
       status: 502,
       code: 'NETWORK_ERROR',
-      message: 'Could not reach the Google Gemini API due to a network error or timeout. Please retry.',
+      message: 'Unable to reach OpenAI over the network right now. Please tap Retry.',
       retryable: true,
       permanent: false,
+    };
+  }
+  if (
+    status === 503 ||
+    status === 502 ||
+    status === 500 ||
+    lower.includes('server_error') ||
+    lower.includes('overloaded')
+  ) {
+    return {
+      status: status >= 500 ? status : 503,
+      code: 'SERVICE_OVERLOADED',
+      message: 'OpenAI ChatGPT is temporarily overloaded. Please retry in a few seconds.',
+      retryable: true,
+      permanent: false,
+      retryAfterMs: retryAfterMs ?? 5_000,
     };
   }
 
   return {
     status: status >= 400 && status <= 599 ? status : 500,
     code: code || 'INTERNAL_ERROR',
-    message: parsedMsg || 'Google Gemini request failed. Please try again.',
+    message: parsedMsg || 'ChatGPT request failed. Please try again.',
     retryable: status >= 500 || status === 0,
     permanent: false,
   };
@@ -433,40 +469,6 @@ function classifyTask(mode: string, prompt: string, hasImage: boolean): AiTaskKi
   return 'simple';
 }
 
-function extractGeminiCitations(response: unknown): AiCitation[] {
-  const r = response as {
-    candidates?: Array<{
-      groundingMetadata?: {
-        groundingChunks?: Array<{ web?: { uri?: string; title?: string } }>;
-      };
-    }>;
-  } | null;
-  const chunks = r?.candidates?.[0]?.groundingMetadata?.groundingChunks;
-  if (!Array.isArray(chunks)) return [];
-
-  const seen = new Set<string>();
-  const citations: AiCitation[] = [];
-  for (const ch of chunks) {
-    const uri = ch?.web?.uri?.trim();
-    if (!uri) continue;
-    try {
-      const u = new URL(uri);
-      if (u.protocol !== 'https:' && u.protocol !== 'http:') continue;
-      if (seen.has(uri)) continue;
-      seen.add(uri);
-      citations.push({
-        title: (ch?.web?.title || u.hostname).trim().slice(0, 140),
-        url: uri,
-        domain: u.hostname.replace(/^www\./, ''),
-      });
-      if (citations.length >= 8) break;
-    } catch {
-      // skip invalid URL
-    }
-  }
-  return citations;
-}
-
 function validateImageInput(image?: AiImageInput): AiImageInput | undefined {
   if (!image) return undefined;
   const mimeType = String(image.mimeType || '').trim().toLowerCase();
@@ -490,6 +492,38 @@ function validateImageInput(image?: AiImageInput): AiImageInput | undefined {
     throw err;
   }
   return { mimeType, data: cleanData };
+}
+
+function createRequestTimeoutSignal(externalSignal?: AbortSignal, timeoutMs = 45_000): {
+  signal: AbortSignal;
+  isTimeout: () => boolean;
+  cleanup: () => void;
+} {
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort(new DOMException('OpenAI request timed out', 'TimeoutError'));
+  }, timeoutMs);
+  const onExternal = () => {
+    clearTimeout(timer);
+    controller.abort(externalSignal?.reason);
+  };
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      onExternal();
+    } else {
+      externalSignal.addEventListener('abort', onExternal, { once: true });
+    }
+  }
+  return {
+    signal: controller.signal,
+    isTimeout: () => timedOut,
+    cleanup: () => {
+      clearTimeout(timer);
+      externalSignal?.removeEventListener('abort', onExternal);
+    },
+  };
 }
 
 function delay(ms: number, signal?: AbortSignal): Promise<void> {
@@ -531,7 +565,17 @@ interface InternalHealthState {
   estimatedCostUsd: number;
 }
 
-export class NexoraGeminiEngine {
+type OpenAiChatMessage = {
+  role: 'system' | 'user' | 'assistant';
+  content:
+    | string
+    | Array<
+        | { type: 'text'; text: string }
+        | { type: 'image_url'; image_url: { url: string; detail?: 'auto' | 'low' | 'high' } }
+      >;
+};
+
+export class NexoraOpenAiEngine {
   private knowledgeBase: AiKnowledgeEntry[] = loadKnowledgeBase();
   private state: InternalHealthState = {
     verified: false,
@@ -603,7 +647,7 @@ export class NexoraGeminiEngine {
     const limits = this.getLimits();
     if (this.dailyCostTracker.usd >= limits.costHardLimitUsd) {
       const err = new Error(
-        `Daily estimated Gemini API cost limit ($${limits.costHardLimitUsd.toFixed(2)}) has been reached. Please try again tomorrow.`
+        `Daily estimated OpenAI API cost limit ($${limits.costHardLimitUsd.toFixed(2)}) has been reached. Please try again tomorrow.`
       );
       Object.assign(err, { status: 429, code: 'DAILY_COST_LIMIT', retryable: false, permanent: true });
       throw err;
@@ -690,21 +734,21 @@ export class NexoraGeminiEngine {
 
     const langDirective =
       language && language.toLowerCase() !== 'auto'
-        ? `- Respond strictly in **${language}**, unless the user explicitly asks to translate into a different language. Preserve proper names, numbers, code, and technical terminology accurately.`
-        : `- Automatically detect the user's language (including Nepali, English, Hindi, German, French, Spanish, Arabic, Chinese, Japanese, Korean, and more) and respond naturally in that same language. Preserve proper names, numbers, and technical terms.`;
+        ? `- Respond strictly in **${language}**, unless the user explicitly asks to translate into a different language. Preserve proper names, code snippets, and technical terms accurately.`
+        : `- Automatically detect the user's language (including Nepali / नेपाली, English, Hindi, Spanish, French, German, Arabic, Portuguese, Russian, Chinese, Japanese, Korean, Bengali, Urdu, Indonesian, Turkish, and 50+ global languages) and respond fluently and accurately in that exact language.`;
 
-    return `You are Google Gemini, integrated directly inside NEXORA ("Connect. Create. Share. Discover.").
+    return `You are ChatGPT (powered by OpenAI), the fast, intelligent AI assistant built into NEXORA ("Connect. Create. Share. Discover.").
 
-OFFICIAL APPROVED NEXORA KNOWLEDGE BASE (use verbatim facts; NEVER invent extra personal details):
+OFFICIAL APPROVED NEXORA KNOWLEDGE BASE (use verbatim facts whenever asked about NEXORA or its founder; NEVER invent extra biographical details):
 ${kbSummary}
 
 CORE RULES:
 - Today's UTC date is ${this.todayKey()}.
 - NEXORA uses a mutual friend system (Add Friend, Friend Requests, Mutual Friends) — never mention followers/following.
-- Never mention or refer to any former platform name. The social app brand is strictly NEXORA.
+- The social app brand is strictly NEXORA.
 ${langDirective}
-- Never fabricate citations, URLs, publication dates, live scores, or current news you cannot verify.
-- Keep answers accurate, well-structured, concise for simple questions, and thorough for educational, coding, math, science, and image questions.`;
+- Support general questions, advanced academic/engineering topics, mathematics, programming, writing, language translation, and educational explanations cleanly with Markdown structure when helpful.
+- Never fabricate citations, URLs, live sports scores, or current news you cannot verify.`;
   }
 
   private buildTaskPrompt(mode: string, prompt: string, language?: string): string {
@@ -731,16 +775,16 @@ ${langDirective}
 
   public switchProvider(_provider: AiProviderId): { primaryProvider: AiProviderId; configured: boolean } {
     return {
-      primaryProvider: 'gemini',
-      configured: Boolean(getGeminiApiKey()),
+      primaryProvider: 'openai',
+      configured: Boolean(getOpenAiApiKey()),
     };
   }
 
   private recordSuccess(model: string, latencyMs: number, ttftMs: number, inTok: number, outTok: number): number {
     this.rollDailyCost();
     const cost =
-      (inTok / 1_000_000) * GEMINI_COST_PER_1M.input +
-      (outTok / 1_000_000) * GEMINI_COST_PER_1M.output;
+      (inTok / 1_000_000) * OPENAI_COST_PER_1M.input +
+      (outTok / 1_000_000) * OPENAI_COST_PER_1M.output;
     this.dailyCostTracker.usd += cost;
 
     const st = this.state;
@@ -780,7 +824,7 @@ ${langDirective}
   }
 
   public getProviderQuotaStatus(): ProviderQuotaStatus {
-    const configured = Boolean(getGeminiApiKey());
+    const configured = Boolean(getOpenAiApiKey());
     const st = this.state;
     const now = Date.now();
     const coolingDown = st.cooldownUntil > now;
@@ -802,7 +846,7 @@ ${langDirective}
     }
 
     return {
-      provider: 'gemini',
+      provider: 'openai',
       configured,
       status,
       coolingDown,
@@ -815,30 +859,95 @@ ${langDirective}
     };
   }
 
+  private lastModelsProbeAt = 0;
+
+  public async ensureFreshHealthProbe(): Promise<void> {
+    const apiKey = getOpenAiApiKey();
+    if (!apiKey) return;
+    const now = Date.now();
+    // Lightweight zero-token reachability check (cached 60s when unverified or stale)
+    if (this.state.verified && this.state.testedAt && now - this.state.testedAt < 60_000) return;
+    if (now - this.lastModelsProbeAt < 60_000) return;
+    this.lastModelsProbeAt = now;
+
+    try {
+      const res = await fetch('https://api.openai.com/v1/models', {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${apiKey}` },
+        signal: AbortSignal.timeout(5000),
+      });
+      if (res.ok) {
+        this.state.verified = true;
+        this.state.testedAt = Date.now();
+        this.state.lastError = null;
+        this.state.lastErrorCode = null;
+        this.state.cooldownUntil = 0;
+        return;
+      }
+      const errText = await res.text();
+      const norm = classifyOpenAiError(Object.assign(new Error(errText || `HTTP ${res.status}`), { status: res.status }));
+      this.state.verified = false;
+      this.state.testedAt = Date.now();
+      this.state.lastError = norm.message;
+      this.state.lastErrorCode = norm.code;
+    } catch (err) {
+      const norm = classifyOpenAiError(err);
+      this.state.verified = false;
+      this.state.testedAt = Date.now();
+      this.state.lastError = norm.message;
+      this.state.lastErrorCode = norm.code;
+    }
+  }
+
   public getStatusSnapshot(uid?: string) {
     this.rollDailyCost();
-    const configured = Boolean(getGeminiApiKey());
-    const models = getGeminiModels();
+    const configured = Boolean(getOpenAiApiKey());
+    const models = getOpenAiModels();
     const st = this.state;
     const quota = this.getProviderQuotaStatus();
     const limits = this.getLimits();
 
     let status: ProviderHealthSnapshot['status'] = 'unconfigured';
-    if (configured) {
-      if (st.verified && !quota.coolingDown) status = 'connected';
-      else if (st.testedAt !== null && (!st.verified || quota.coolingDown)) status = 'unavailable';
-      else status = 'not_tested';
+    let availabilityStatus: AiAvailabilityStatus = 'configuration_required';
+    let availabilityLabel: ProviderHealthSnapshot['availabilityLabel'] = 'Configuration Required';
+
+    if (!configured) {
+      status = 'unconfigured';
+      availabilityStatus = 'configuration_required';
+      availabilityLabel = 'Configuration Required';
+    } else if (st.lastErrorCode === 'API_KEY_INVALID' || st.lastErrorCode === 'PERMISSION_DENIED') {
+      status = 'unavailable';
+      availabilityStatus = 'configuration_required';
+      availabilityLabel = 'Configuration Required';
+    } else if (st.verified && !quota.coolingDown) {
+      status = 'connected';
+      availabilityStatus = 'connected';
+      availabilityLabel = 'Connected';
+    } else if (st.testedAt !== null && (!st.verified || quota.coolingDown)) {
+      status = 'unavailable';
+      availabilityStatus = 'temporarily_unavailable';
+      availabilityLabel = 'Temporarily Unavailable';
+    } else {
+      status = 'not_tested';
+      availabilityStatus = 'temporarily_unavailable';
+      availabilityLabel = 'Temporarily Unavailable';
     }
 
     const avg = (arr: number[]) =>
       arr.length === 0 ? null : Math.round(arr.reduce((a, b) => a + b, 0) / arr.length);
 
+    const safeErrorMessage = configured
+      ? st.lastError
+      : 'OPENAI_API_KEY is not set on the backend server. Configure OPENAI_API_KEY and restart.';
+
     const providerSnap: ProviderHealthSnapshot = {
-      id: 'gemini',
-      label: 'Google Gemini',
+      id: 'openai',
+      label: 'OpenAI ChatGPT',
       role: 'primary',
       configured,
       status,
+      availabilityStatus,
+      availabilityLabel,
       verified: configured ? st.verified : false,
       model: st.lastActiveModel || models.primary,
       fastModel: models.primary,
@@ -846,7 +955,7 @@ ${langDirective}
       capabilities: {
         text: true,
         streaming: true,
-        webSearch: true,
+        webSearch: false,
         multilingual: true,
         vision: true,
         audio: true,
@@ -856,8 +965,8 @@ ${langDirective}
       lastLatencyMs: st.lastLatencyMs,
       lastTtftMs: st.lastTtftMs,
       avgLatencyMs: avg(st.latencies),
-      lastError: configured ? st.lastError : 'GEMINI_API_KEY is not configured on the server.',
-      lastErrorCode: configured ? st.lastErrorCode : 'API_KEY_MISSING',
+      lastError: safeErrorMessage,
+      lastErrorCode: configured ? st.lastErrorCode : 'OPENAI_API_KEY_MISSING',
       coolingDown: quota.coolingDown,
       cooldownRemainingSec: quota.cooldownRemainingSec,
       quota,
@@ -868,7 +977,9 @@ ${langDirective}
     return {
       ok: true,
       configured,
-      primaryProvider: 'gemini',
+      availabilityStatus,
+      availabilityLabel,
+      primaryProvider: 'openai',
       primaryModel: st.lastActiveModel || models.primary,
       fallbackOrder: models.fallbackChain,
       avgLatencyMs: avg(this.recentLatencies),
@@ -884,8 +995,7 @@ ${langDirective}
       providers: [providerSnap],
       endpoints: [
         '/api/ai/stream',
-        '/api/ai/gemini',
-        '/api/ai/gimini',
+        '/api/ai/chatgpt',
         '/api/ai/transcribe',
         '/api/ai/status',
         '/api/ai/test',
@@ -894,7 +1004,7 @@ ${langDirective}
     };
   }
 
-  public async checkProviderHealth(_provider: AiProviderId = 'gemini'): Promise<{
+  public async checkProviderHealth(_provider: AiProviderId = 'openai'): Promise<{
     id: AiProviderId;
     label: string;
     configured: boolean;
@@ -904,21 +1014,21 @@ ${langDirective}
     error: string | null;
     code?: string;
   }> {
-    const models = getGeminiModels();
-    if (!getGeminiApiKey()) {
+    const models = getOpenAiModels();
+    const apiKey = getOpenAiApiKey();
+    if (!apiKey) {
       return {
-        id: 'gemini',
-        label: 'Google Gemini',
+        id: 'openai',
+        label: 'OpenAI ChatGPT',
         configured: false,
         connected: false,
         latencyMs: null,
         model: models.primary,
-        error: 'GEMINI_API_KEY is not configured on the server.',
-        code: 'API_KEY_MISSING',
+        error: 'OPENAI_API_KEY is not configured on the server.',
+        code: 'OPENAI_API_KEY_MISSING',
       };
     }
 
-    const ai = createGeminiClient();
     let lastNorm: NormalizedAiError | null = null;
     let lastModel = models.primary;
 
@@ -926,19 +1036,36 @@ ${langDirective}
       lastModel = model;
       const t0 = Date.now();
       try {
-        const res = await ai.models.generateContent({
-          model,
-          contents: 'Reply with OK only.',
+        const res = await fetch('https://api.openai.com/v1/chat/completions', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${apiKey}`,
+          },
+          body: JSON.stringify({
+            model,
+            messages: [{ role: 'user', content: 'Reply with OK only.' }],
+            max_tokens: 12,
+            temperature: 0,
+          }),
+          signal: AbortSignal.timeout(12_000),
         });
-        const text = (res.text || '').trim();
+        if (!res.ok) {
+          const errText = await res.text();
+          throw Object.assign(new Error(errText || `HTTP ${res.status}`), { status: res.status });
+        }
+        const json = (await res.json()) as {
+          choices?: Array<{ message?: { content?: string } }>;
+        };
+        const text = (json.choices?.[0]?.message?.content || '').trim();
         const latencyMs = Date.now() - t0;
         if (!text) {
-          throw Object.assign(new Error('Google Gemini returned an empty test response.'), { status: 502 });
+          throw Object.assign(new Error('OpenAI returned an empty test response.'), { status: 502 });
         }
-        this.recordSuccess(model, latencyMs, latencyMs, 6, estimateTokens(text));
+        this.recordSuccess(model, latencyMs, latencyMs, 8, estimateTokens(text));
         return {
-          id: 'gemini',
-          label: 'Google Gemini',
+          id: 'openai',
+          label: 'OpenAI ChatGPT',
           configured: true,
           connected: true,
           latencyMs,
@@ -946,21 +1073,21 @@ ${langDirective}
           error: null,
         };
       } catch (err) {
-        const norm = classifyGeminiError(err);
+        const norm = classifyOpenAiError(err);
         lastNorm = norm;
         if (norm.permanent) break;
       }
     }
 
-    if (lastNorm) this.recordProviderError('gemini', lastNorm);
+    if (lastNorm) this.recordProviderError('openai', lastNorm);
     return {
-      id: 'gemini',
-      label: 'Google Gemini',
+      id: 'openai',
+      label: 'OpenAI ChatGPT',
       configured: true,
       connected: false,
       latencyMs: null,
       model: lastModel,
-      error: lastNorm?.message || 'Google Gemini is currently unavailable.',
+      error: lastNorm?.message || 'OpenAI ChatGPT is currently unavailable.',
       code: lastNorm?.code || 'UNAVAILABLE',
     };
   }
@@ -991,19 +1118,19 @@ ${langDirective}
     const startedAt = Date.now();
     const cleanData = String(req.base64Data || '').replace(/^data:[^;]+;base64,/, '').trim();
     const mimeType = String(req.mimeType || 'audio/webm').split(';')[0].trim().toLowerCase();
-    const allowedMimes = new Set([
-      'audio/webm',
-      'audio/mp3',
-      'audio/mpeg',
-      'audio/mp4',
-      'audio/m4a',
-      'audio/ogg',
-      'audio/wav',
-      'audio/wave',
-      'audio/x-wav',
-      'audio/aac',
-      'audio/flac',
-    ]);
+    const mimeToExt: Record<string, string> = {
+      'audio/webm': 'webm',
+      'audio/mp3': 'mp3',
+      'audio/mpeg': 'mp3',
+      'audio/mp4': 'm4a',
+      'audio/m4a': 'm4a',
+      'audio/x-m4a': 'm4a',
+      'audio/ogg': 'ogg',
+      'audio/wav': 'wav',
+      'audio/wave': 'wav',
+      'audio/x-wav': 'wav',
+      'audio/flac': 'flac',
+    };
     if (!cleanData || cleanData.length > 11_000_000) {
       throw Object.assign(new Error('Audio payload missing or exceeds ~8 MB limit.'), {
         status: 400,
@@ -1011,7 +1138,8 @@ ${langDirective}
         retryable: false,
       });
     }
-    if (!allowedMimes.has(mimeType)) {
+    const ext = mimeToExt[mimeType];
+    if (!ext) {
       throw Object.assign(new Error(`Unsupported audio MIME type: ${mimeType}`), {
         status: 400,
         code: 'UNSUPPORTED_AUDIO_TYPE',
@@ -1020,28 +1148,32 @@ ${langDirective}
     }
 
     const userUsage = this.enforceRateAndCostLimits(req.uid);
-    const ai = createGeminiClient();
-    const langHint = req.language && req.language !== 'auto' ? ` Expected language: ${req.language}.` : '';
-    const customInstruction = req.prompt?.trim()
-      ? req.prompt.trim().slice(0, 400)
-      : `Transcribe this audio accurately word-for-word without commentary.${langHint}`;
+    const apiKey = requireOpenAiApiKey();
+    const { transcribeModel } = getOpenAiModels();
+
+    const buffer = Buffer.from(cleanData, 'base64');
+    const form = new FormData();
+    form.append('file', new Blob([buffer], { type: mimeType }), `voice.${ext}`);
+    form.append('model', transcribeModel);
+    if (req.prompt?.trim()) {
+      form.append('prompt', req.prompt.trim().slice(0, 400));
+    }
 
     try {
-      const response = await ai.models.generateContent({
-        model: 'gemini-3.5-transcribe',
-        contents: {
-          parts: [
-            {
-              inlineData: {
-                mimeType,
-                data: cleanData,
-              },
-            },
-            { text: customInstruction },
-          ],
+      const response = await fetch('https://api.openai.com/v1/audio/transcriptions', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
         },
+        body: form,
+        signal: AbortSignal.timeout(45_000),
       });
-      const text = (response.text || '').trim();
+      if (!response.ok) {
+        const errText = await response.text();
+        throw Object.assign(new Error(errText || `HTTP ${response.status}`), { status: response.status });
+      }
+      const parsed = (await response.json()) as { text?: string };
+      const text = (parsed.text || '').trim();
       const latencyMs = Date.now() - startedAt;
       if (!text) {
         throw Object.assign(new Error('No speech could be detected in this audio.'), {
@@ -1049,11 +1181,11 @@ ${langDirective}
           code: 'EMPTY_TRANSCRIPT',
         });
       }
-      this.recordSuccess('gemini-3.5-transcribe', latencyMs, latencyMs, 320, estimateTokens(text));
-      return { text, model: 'gemini-3.5-transcribe', latencyMs, userUsage };
+      this.recordSuccess(transcribeModel, latencyMs, latencyMs, 320, estimateTokens(text));
+      return { text, model: transcribeModel, latencyMs, userUsage };
     } catch (err) {
-      const norm = classifyGeminiError(err);
-      this.recordProviderError('gemini', norm);
+      const norm = classifyOpenAiError(err);
+      this.recordProviderError('openai', norm);
       throw Object.assign(new Error(norm.message), norm);
     }
   }
@@ -1081,7 +1213,7 @@ ${langDirective}
       if (kbMatch) {
         const latencyMs = Math.max(0, Date.now() - startedAt);
         cb.onMeta?.({
-          provider: 'gemini',
+          provider: 'openai',
           model: 'official-knowledge-base',
           taskKind: 'founder_kb',
           webSearchUsed: false,
@@ -1112,21 +1244,15 @@ ${langDirective}
     // 2. Enforce transparent per-user rate limit & daily cost cap
     const userUsage = this.enforceRateAndCostLimits(req.uid);
 
-    // 3. Task classification & safe cache lookup (text-only single-turn non-current queries)
+    // 3. Task classification & safe cache lookup
     const effectivePrompt = rawPrompt || 'Describe this image clearly and answer any visible questions.';
     const taskKind = classifyTask(mode, effectivePrompt, Boolean(validImage));
     const trimmedHistory = (Array.isArray(req.history) ? req.history : [])
       .filter((h) => h && typeof h.text === 'string' && h.text.trim())
       .slice(-14);
 
-    const wantWebSearch =
-      !validImage &&
-      mode === 'chat' &&
-      (req.webSearch === 'on' || (req.webSearch !== 'off' && taskKind === 'current_info'));
-
     const cacheable =
       !validImage &&
-      !wantWebSearch &&
       trimmedHistory.length === 0 &&
       !req.simulateFailures &&
       (mode === 'hashtags' || mode === 'translate' || mode === 'alt_text' || taskKind === 'simple');
@@ -1137,7 +1263,7 @@ ${langDirective}
       if (hit && hit.expiresAt > Date.now()) {
         this.cacheHits += 1;
         cb.onMeta?.({
-          provider: 'gemini',
+          provider: 'openai',
           model: hit.model,
           taskKind: hit.taskKind,
           webSearchUsed: false,
@@ -1147,7 +1273,7 @@ ${langDirective}
         cb.onStatus?.('completed', 'Completed (cached)');
         return {
           text: hit.text,
-          provider: 'gemini',
+          provider: 'openai',
           model: hit.model,
           taskKind: hit.taskKind,
           ttftMs: 1,
@@ -1165,47 +1291,54 @@ ${langDirective}
       }
     }
 
-    // 4. Controlled admin simulation hook (never used for normal traffic)
-    if (req.simulateFailures?.gemini) {
-      const sim = req.simulateFailures.gemini;
+    // 4. Controlled admin simulation hook
+    if (req.simulateFailures?.openai) {
+      const sim = req.simulateFailures.openai;
       const simErr = Object.assign(new Error(sim.message || `Simulated HTTP ${sim.status}`), {
         status: sim.status,
         code: sim.code,
         retryAfterMs: sim.retryAfterSec ? sim.retryAfterSec * 1000 : undefined,
       });
-      const norm = classifyGeminiError(simErr);
-      this.recordProviderError('gemini', norm);
+      const norm = classifyOpenAiError(simErr);
+      this.recordProviderError('openai', norm);
       const wrapped = new Error(norm.message);
-      Object.assign(wrapped, { ...norm, failoverChain: [`gemini: SIMULATED_${sim.status}_${norm.code}`] });
+      Object.assign(wrapped, { ...norm, failoverChain: [`openai: SIMULATED_${sim.status}_${norm.code}`] });
       throw wrapped;
     }
 
-    // 5. Direct official Google Gemini API call (never switches to another AI provider)
-    const ai = createGeminiClient();
-    const { fallbackChain } = getGeminiModels();
+    // 5. Official OpenAI Chat Completions API call
+    const apiKey = requireOpenAiApiKey();
+    const { fallbackChain } = getOpenAiModels();
     const modelsToTry = req.disableFallback ? [fallbackChain[0]] : fallbackChain;
 
     const systemInstruction = this.buildSystemInstruction(language);
     const taskPrompt = this.buildTaskPrompt(mode, effectivePrompt, language);
 
-    const userParts: Part[] = [];
-    if (validImage) {
-      userParts.push({
-        inlineData: {
-          mimeType: validImage.mimeType,
-          data: validImage.data,
-        },
-      });
-    }
-    userParts.push({ text: taskPrompt });
-
-    const contents: Array<{ role: 'user' | 'model'; parts: Part[] }> = [
+    const messages: OpenAiChatMessage[] = [
+      { role: 'system', content: systemInstruction },
       ...trimmedHistory.map((h) => ({
-        role: (h.role === 'model' ? 'model' : 'user') as 'user' | 'model',
-        parts: [{ text: String(h.text).slice(0, 4000) }],
+        role: (h.role === 'model' || h.role === 'assistant' ? 'assistant' : 'user') as 'assistant' | 'user',
+        content: String(h.text).slice(0, 4000),
       })),
-      { role: 'user', parts: userParts },
     ];
+
+    if (validImage) {
+      messages.push({
+        role: 'user',
+        content: [
+          { type: 'text', text: taskPrompt },
+          {
+            type: 'image_url',
+            image_url: {
+              url: `data:${validImage.mimeType};base64,${validImage.data}`,
+              detail: 'auto',
+            },
+          },
+        ],
+      });
+    } else {
+      messages.push({ role: 'user', content: taskPrompt });
+    }
 
     const inputTextForEstimate =
       systemInstruction + trimmedHistory.map((h) => h.text || '').join('') + taskPrompt;
@@ -1214,12 +1347,11 @@ ${langDirective}
     const failoverChain: string[] = [];
     let lastError: NormalizedAiError | null = null;
 
-    cb.onStatus?.('connecting', 'Connecting to Google Gemini…');
+    cb.onStatus?.('connecting', 'Connecting to OpenAI ChatGPT…');
 
     for (let mi = 0; mi < modelsToTry.length; mi++) {
       const model = modelsToTry[mi];
-      const useThinking = model.startsWith('gemini-4-');
-      const maxAttempts = mi === 0 ? 2 : 1; // Safe single retry on primary model for transient 503/network
+      const maxAttempts = mi === 0 ? 2 : 1;
 
       for (let attempt = 1; attempt <= maxAttempts; attempt++) {
         let emittedAny = false;
@@ -1227,77 +1359,109 @@ ${langDirective}
 
         try {
           if (mi > 0 && attempt === 1) {
-            cb.onStatus?.('switching_provider', `Trying Gemini model ${model}…`, {
+            cb.onStatus?.('switching_provider', `Trying ChatGPT model ${model}…`, {
               from: modelsToTry[mi - 1],
               to: model,
             });
           } else if (attempt > 1) {
             cb.onStatus?.('thinking', `Temporary spike — retrying ${model}…`);
           } else {
-            cb.onStatus?.('thinking', wantWebSearch ? 'Searching with Google…' : 'Thinking…');
+            cb.onStatus?.('thinking', 'Thinking…');
           }
 
-          const config: Record<string, unknown> = {
-            systemInstruction,
-            temperature: mode === 'translate' || taskKind === 'math' ? 0.3 : 0.7,
-            ...(useThinking ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } : {}),
-            ...(wantWebSearch ? { tools: [{ googleSearch: {} }] } : {}),
-          };
-
+          const temperature = mode === 'translate' || taskKind === 'math' ? 0.3 : 0.7;
           let fullText = '';
-          let citations: AiCitation[] = [];
+          const timeoutSig = createRequestTimeoutSignal(req.signal, 45_000);
 
-          if (stream) {
-            const responseStream = await ai.models.generateContentStream({
-              model,
-              contents,
-              config,
+          try {
+            const res = await fetch('https://api.openai.com/v1/chat/completions', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${apiKey}`,
+              },
+              body: JSON.stringify({
+                model,
+                messages,
+                temperature,
+                stream,
+              }),
+              signal: timeoutSig.signal,
             });
 
-            cb.onMeta?.({
-              provider: 'gemini',
-              model,
-              taskKind,
-              webSearchUsed: wantWebSearch,
-              cached: false,
-              failoverFrom: mi > 0 ? modelsToTry[0] : undefined,
-            });
-
-            for await (const chunk of responseStream) {
-              if (req.signal?.aborted) {
-                const abortErr = new Error('Aborted');
-                abortErr.name = 'AbortError';
-                throw abortErr;
-              }
-              const delta = chunk.text || '';
-              if (delta) {
-                if (firstTokenAt === null) {
-                  firstTokenAt = Date.now();
-                  cb.onStatus?.('generating', 'Generating response…');
-                }
-                emittedAny = true;
-                fullText += delta;
-                cb.onToken?.(delta);
-              }
-              if (wantWebSearch) {
-                const found = extractGeminiCitations(chunk);
-                if (found.length > 0) citations = found;
-              }
+            if (!res.ok) {
+              const errText = await res.text();
+              throw Object.assign(new Error(errText || `HTTP ${res.status}`), { status: res.status });
             }
-          } else {
-            const response = await ai.models.generateContent({
-              model,
-              contents,
-              config,
-            });
-            fullText = (response.text || '').trim();
-            if (wantWebSearch) citations = extractGeminiCitations(response);
-            firstTokenAt = Date.now();
+
+            if (stream) {
+              if (!res.body) {
+                throw Object.assign(new Error('OpenAI stream body unavailable.'), { status: 502 });
+              }
+
+              cb.onMeta?.({
+                provider: 'openai',
+                model,
+                taskKind,
+                webSearchUsed: false,
+                cached: false,
+                failoverFrom: mi > 0 ? modelsToTry[0] : undefined,
+              });
+
+              const reader = res.body.getReader();
+              const decoder = new TextDecoder();
+              let sseBuffer = '';
+
+              while (true) {
+                if (req.signal?.aborted) {
+                  const abortErr = new Error('Aborted');
+                  abortErr.name = 'AbortError';
+                  throw abortErr;
+                }
+                const { value, done } = await reader.read();
+                if (done) break;
+                sseBuffer += decoder.decode(value, { stream: true });
+                const lines = sseBuffer.split('\n');
+                sseBuffer = lines.pop() || '';
+
+                for (const rawLine of lines) {
+                  const line = rawLine.trim();
+                  if (!line.startsWith('data:')) continue;
+                  const payload = line.slice(5).trim();
+                  if (!payload || payload === '[DONE]') continue;
+                  try {
+                    const chunk = JSON.parse(payload) as {
+                      choices?: Array<{ delta?: { content?: string } }>;
+                    };
+                    const delta = chunk.choices?.[0]?.delta?.content || '';
+                    if (delta) {
+                      if (firstTokenAt === null) {
+                        firstTokenAt = Date.now();
+                        cb.onStatus?.('generating', 'Generating response…');
+                      }
+                      emittedAny = true;
+                      fullText += delta;
+                      cb.onToken?.(delta);
+                    }
+                  } catch {
+                    // Ignore partial JSON frames
+                  }
+                }
+              }
+            } else {
+              const json = (await res.json()) as {
+                choices?: Array<{ message?: { content?: string } }>;
+              };
+              fullText = (json.choices?.[0]?.message?.content || '').trim();
+              firstTokenAt = Date.now();
+            }
+          } finally {
+            timeoutSig.cleanup();
           }
 
           const cleanText = fullText.trim();
           if (!cleanText) {
-            throw Object.assign(new Error('Google Gemini returned an empty response.'), {
+            throw Object.assign(new Error('OpenAI ChatGPT returned an empty response.'), {
               status: 502,
               code: 'EMPTY_RESPONSE',
             });
@@ -1313,16 +1477,6 @@ ${langDirective}
             estimatedInputTokens,
             estimatedOutputTokens
           );
-
-          const webSearchVerified = wantWebSearch && citations.length > 0;
-          const webSearchNote =
-            wantWebSearch && !webSearchVerified
-              ? 'Google Search grounding ran, but no external source links were returned for this answer.'
-              : undefined;
-
-          if (wantWebSearch || citations.length > 0) {
-            cb.onCitations?.(citations, webSearchVerified, webSearchNote);
-          }
 
           if (cacheable && cleanText.length <= 4000) {
             if (this.cache.size >= 100) {
@@ -1341,15 +1495,14 @@ ${langDirective}
 
           return {
             text: cleanText,
-            provider: 'gemini',
+            provider: 'openai',
             model,
             taskKind,
             ttftMs,
             latencyMs,
-            citations,
-            webSearchUsed: wantWebSearch,
-            webSearchVerified,
-            webSearchNote,
+            citations: [],
+            webSearchUsed: false,
+            webSearchVerified: false,
             cached: false,
             failoverChain,
             estimatedInputTokens,
@@ -1358,27 +1511,29 @@ ${langDirective}
             userUsage,
           };
         } catch (err) {
-          if ((err as Error)?.name === 'AbortError' || req.signal?.aborted) throw err;
+          if (req.signal?.aborted) throw err;
           if (emittedAny) throw err;
 
-          const norm = classifyGeminiError(err);
+          const errObj =
+            (err as Error)?.name === 'AbortError'
+              ? Object.assign(new Error('OpenAI request timed out'), { name: 'TimeoutError', status: 504 })
+              : err;
+          const norm = classifyOpenAiError(errObj);
           lastError = norm;
           failoverChain.push(`${model}: ${norm.status} ${norm.code}`);
 
-          // Never retry permanent invalid key / permission / bad request errors
           if (norm.permanent) {
-            this.recordProviderError('gemini', norm);
+            this.recordProviderError('openai', norm);
             const wrapped = new Error(norm.message);
             Object.assign(wrapped, { ...norm, failoverChain });
             throw wrapped;
           }
 
-          // Safe single short retry on transient 503/5xx/network errors
           if (attempt < maxAttempts && norm.retryable && norm.status !== 429) {
-            await delay(700, req.signal);
+            await delay(600, req.signal);
             continue;
           }
-          break; // advance to next available Gemini model in project
+          break;
         }
       }
     }
@@ -1386,15 +1541,15 @@ ${langDirective}
     const finalErr: NormalizedAiError = lastError || {
       status: 503,
       code: 'SERVICE_UNAVAILABLE',
-      message: 'Google Gemini is temporarily unavailable. Please retry in a few moments.',
+      message: 'OpenAI ChatGPT is temporarily unavailable. Please retry in a few moments.',
       retryable: true,
       permanent: false,
     };
-    this.recordProviderError('gemini', finalErr);
+    this.recordProviderError('openai', finalErr);
     const wrapped = new Error(finalErr.message);
     Object.assign(wrapped, { ...finalErr, failoverChain });
     throw wrapped;
   }
 }
 
-export const aiEngine = new NexoraGeminiEngine();
+export const aiEngine = new NexoraOpenAiEngine();
