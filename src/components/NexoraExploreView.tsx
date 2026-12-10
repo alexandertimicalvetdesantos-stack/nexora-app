@@ -29,6 +29,7 @@ import {
 import {
   collection,
   doc,
+  getDoc,
   increment,
   limit,
   onSnapshot,
@@ -180,6 +181,33 @@ export function NexoraExploreView({
     );
     return unsub;
   }, [myUid]);
+
+  // Resolve existing community memberships so Join does not overwrite an already-joined member doc
+  useEffect(() => {
+    if (!myUid || communities.length === 0) return;
+    let cancelled = false;
+    Promise.all(
+      communities.map(async (c) => {
+        if (c.creatorUid === myUid) return c.id;
+        try {
+          const snap = await getDoc(doc(db, 'communities', c.id, 'members', myUid));
+          return snap.exists() ? c.id : null;
+        } catch {
+          return null;
+        }
+      })
+    ).then((ids) => {
+      if (cancelled) return;
+      const next = new Set<string>();
+      for (const id of ids) {
+        if (id) next.add(id);
+      }
+      setJoinedCommunityIds(next);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [communities, myUid]);
 
   // Live Football Sports Hub preview from real ESPN proxy
   useEffect(() => {
@@ -364,14 +392,25 @@ export function NexoraExploreView({
   }, [sportsMatches, term]);
 
   const handleQuickJoinCommunity = async (c: CommunityDoc) => {
-    if (!myUid) return;
+    if (!myUid || joiningCommunityId === c.id) return;
     if (c.privacy !== 'public') {
       onOpenCommunity(c.id);
       return;
     }
     setJoiningCommunityId(c.id);
+    const memberRef = doc(db, 'communities', c.id, 'members', myUid);
     try {
-      await setDoc(doc(db, 'communities', c.id, 'members', myUid), {
+      const existingMember = await getDoc(memberRef);
+      if (existingMember.exists()) {
+        setJoinedCommunityIds((prev) => {
+          const next = new Set(prev);
+          next.add(c.id);
+          return next;
+        });
+        showToast(`You are already a member of ${c.name}.`, 'info');
+        return;
+      }
+      await setDoc(memberRef, {
         uid: myUid,
         role: 'member',
         joinedAt: serverTimestamp(),
@@ -473,12 +512,12 @@ export function NexoraExploreView({
     return (
       <div
         key={p.uid}
-        className="rounded-2xl bg-white dark:bg-[#131622] border border-zinc-200 dark:border-zinc-800 p-3.5 flex items-center justify-between gap-3"
+        className="rounded-2xl bg-white dark:bg-[#131622] border border-zinc-200 dark:border-zinc-800 p-3.5 flex flex-wrap items-center justify-between gap-2.5 min-w-0"
       >
         <button
           type="button"
           onClick={() => onOpenProfile(p.uid)}
-          className="flex items-center gap-3 min-w-0 text-left flex-1 cursor-pointer"
+          className="flex items-center gap-3 min-w-0 text-left flex-1 basis-[180px] cursor-pointer touch-manipulation"
         >
           <Avatar src={p.photoURL} name={p.displayName} size="md" showStatus isOnline={onlineUids.has(p.uid)} />
           <div className="min-w-0">
@@ -496,7 +535,7 @@ export function NexoraExploreView({
             )}
           </div>
         </button>
-        {renderFriendshipAction(p.uid)}
+        <div className="shrink-0">{renderFriendshipAction(p.uid)}</div>
       </div>
     );
   };
@@ -1005,12 +1044,12 @@ export function NexoraExploreView({
                     return (
                       <div
                         key={req.id}
-                        className="rounded-xl bg-white dark:bg-[#131622] border border-zinc-200 dark:border-zinc-800 p-3 flex items-center justify-between gap-2.5"
+                        className="rounded-xl bg-white dark:bg-[#131622] border border-zinc-200 dark:border-zinc-800 p-3 flex flex-wrap items-center justify-between gap-2.5 min-w-0"
                       >
                         <button
                           type="button"
                           onClick={() => onOpenProfile(req.fromUid)}
-                          className="flex items-center gap-2.5 min-w-0 text-left cursor-pointer"
+                          className="flex items-center gap-2.5 min-w-0 flex-1 basis-[170px] text-left cursor-pointer touch-manipulation"
                         >
                           <Avatar
                             src={sender?.photoURL}
@@ -1144,10 +1183,11 @@ export function NexoraExploreView({
                 {trendingReels.slice(0, 4).map((reel) => {
                   const author = profilesMap[reel.authorUid];
                   return (
-                    <div
+                    <button
+                      type="button"
                       key={reel.id}
                       onClick={onOpenReels}
-                      className="group cursor-pointer rounded-2xl overflow-hidden bg-zinc-950 border border-zinc-200 dark:border-zinc-800 relative aspect-[9/14]"
+                      className="group cursor-pointer touch-manipulation text-left w-full rounded-2xl overflow-hidden bg-zinc-950 border border-zinc-200 dark:border-zinc-800 relative aspect-[9/14]"
                     >
                       {reel.mediaUrls[0] && isSafeUrl(reel.mediaUrls[0]) && (
                         <video
@@ -1167,7 +1207,7 @@ export function NexoraExploreView({
                           <p className="text-[11px] text-white/80 line-clamp-1">{reel.caption || 'Watch reel'}</p>
                         </div>
                       </div>
-                    </div>
+                    </button>
                   );
                 })}
               </div>
@@ -1207,12 +1247,12 @@ export function NexoraExploreView({
                   return (
                     <div
                       key={c.id}
-                      className="rounded-2xl bg-white dark:bg-[#131622] border border-zinc-200 dark:border-zinc-800 p-3.5 flex items-center justify-between gap-3"
+                      className="rounded-2xl bg-white dark:bg-[#131622] border border-zinc-200 dark:border-zinc-800 p-3.5 flex flex-wrap items-center justify-between gap-2.5 min-w-0"
                     >
                       <button
                         type="button"
                         onClick={() => onOpenCommunity(c.id)}
-                        className="flex items-center gap-3 min-w-0 text-left flex-1 cursor-pointer"
+                        className="flex items-center gap-3 min-w-0 text-left flex-1 basis-[180px] cursor-pointer touch-manipulation"
                       >
                         <div className="w-11 h-11 rounded-xl nexora-gradient text-white flex items-center justify-center font-display font-bold text-xs shrink-0 overflow-hidden">
                           {c.photoURL && isSafeUrl(c.photoURL) ? (

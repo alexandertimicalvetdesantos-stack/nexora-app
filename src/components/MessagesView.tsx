@@ -413,7 +413,7 @@ export function MessagesView({
     const unreadVal = activeConv.unreadByUid?.[myUid] || 0;
     const updatedMs = (activeConv.updatedAt as { toMillis?: () => number } | undefined)?.toMillis?.() || 0;
     const lastReadMs = activeConv.lastReadMsByUid?.[myUid] || 0;
-    if (unreadVal > 0 || (updatedMs > lastReadMs && activeConv.lastMessageSenderUid !== myUid)) {
+    if (unreadVal > 0 || (Boolean(activeConv.lastMessageSenderUid) && activeConv.lastMessageSenderUid !== myUid && updatedMs > lastReadMs)) {
       const nextUnreadMap = { ...(activeConv.unreadByUid || {}), [myUid]: 0 };
       const nextReadMap = { ...(activeConv.lastReadMsByUid || {}), [myUid]: Date.now() };
       updateDoc(doc(db, 'conversations', activeConv.id), {
@@ -424,9 +424,11 @@ export function MessagesView({
     }
   }, [activeConv, myUid]);
 
+  const isMemberOfSelectedConv = Boolean(activeConv && myUid && activeConv.members.includes(myUid));
+
   // Subscribe to messages inside selected conversation + mark Seen receipts
   useEffect(() => {
-    if (!selectedConvId || !myUid) {
+    if (!selectedConvId || !myUid || !isMemberOfSelectedConv) {
       setMessages([]);
       return;
     }
@@ -465,7 +467,7 @@ export function MessagesView({
       (err) => handleFirestoreError(err, OperationType.LIST, `conversations/${selectedConvId}/messages`)
     );
     return unsub;
-  }, [myUid, selectedConvId, chatSearchOpen]);
+  }, [myUid, selectedConvId, isMemberOfSelectedConv, chatSearchOpen]);
 
   const getConversationRestriction = (conv: ConversationDoc | null): string | null => {
     if (!conv || conv.isGroup || !myUid) return null;
@@ -1084,6 +1086,10 @@ export function MessagesView({
       return;
     }
     const members = Array.from(new Set([myUid, ...groupPicked]));
+    if (members.length < 2) {
+      showToast('Select at least one other person for the group.', 'info');
+      return;
+    }
     try {
       const ref = await addDoc(collection(db, 'conversations'), {
         isGroup: true,
@@ -1112,10 +1118,10 @@ export function MessagesView({
   };
 
   return (
-    <div className="max-w-6xl mx-auto w-full h-[calc(100vh-145px)] lg:h-[calc(100vh-90px)] rounded-3xl bg-white dark:bg-[#131622] border border-zinc-200 dark:border-zinc-800 overflow-hidden grid grid-cols-1 lg:grid-cols-12">
+    <div className="max-w-6xl mx-auto w-full h-[calc(100dvh-134px)] min-h-[380px] lg:h-[calc(100vh-90px)] rounded-3xl bg-white dark:bg-[#131622] border border-zinc-200 dark:border-zinc-800 overflow-hidden grid grid-cols-1 lg:grid-cols-12">
       {/* Left Sidebar: Conversations & Call History */}
       <div
-        className={`lg:col-span-4 border-r border-zinc-200 dark:border-zinc-800 flex flex-col min-h-0 ${
+        className={`lg:col-span-4 border-r border-zinc-200 dark:border-zinc-800 flex flex-col min-h-0 min-w-0 ${
           selectedConvId ? 'hidden lg:flex' : 'flex'
         }`}
       >
@@ -1394,7 +1400,7 @@ export function MessagesView({
 
       {/* Right Pane: Active Chat Thread */}
       <div
-        className={`lg:col-span-8 flex flex-col min-h-0 relative ${
+        className={`lg:col-span-8 flex flex-col min-h-0 min-w-0 relative ${
           selectedConvId ? 'flex' : 'hidden lg:flex'
         }`}
       >
@@ -1416,11 +1422,12 @@ export function MessagesView({
             {(() => {
               const info = getConvDisplay(activeConv);
               return (
-                <div className="px-4 py-3 border-b border-zinc-200 dark:border-zinc-800 flex items-center justify-between gap-2 bg-white dark:bg-[#131622] z-10">
-                  <div className="flex items-center gap-3 min-w-0">
+                <div className="px-2.5 sm:px-4 py-2.5 sm:py-3 border-b border-zinc-200 dark:border-zinc-800 flex items-center justify-between gap-1.5 sm:gap-2 bg-white dark:bg-[#131622] z-10 min-w-0">
+                  <div className="flex items-center gap-2 sm:gap-3 min-w-0">
                     <button
+                      type="button"
                       onClick={() => setSelectedConvId(null)}
-                      className="lg:hidden p-2 rounded-xl hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                      className="lg:hidden p-1.5 sm:p-2 rounded-xl hover:bg-zinc-100 dark:hover:bg-zinc-800 shrink-0 touch-manipulation cursor-pointer"
                       aria-label="Back to chats"
                     >
                       <ArrowLeft className="w-5 h-5" />
@@ -1453,47 +1460,52 @@ export function MessagesView({
                     {info.peerUid && (
                       <>
                         <button
+                          type="button"
                           onClick={() => startCall(info.peerUid!, 'audio')}
                           title="Audio Call"
-                          className="min-h-[38px] min-w-[38px] rounded-xl hover:bg-zinc-100 dark:hover:bg-zinc-800 flex items-center justify-center text-purple-600 dark:text-purple-400"
+                          className="min-h-[36px] min-w-[36px] sm:min-h-[38px] sm:min-w-[38px] rounded-xl hover:bg-zinc-100 dark:hover:bg-zinc-800 flex items-center justify-center text-purple-600 dark:text-purple-400 touch-manipulation cursor-pointer"
                         >
                           <Phone className="w-4 h-4" />
                         </button>
                         <button
+                          type="button"
                           onClick={() => startCall(info.peerUid!, 'video')}
                           title="Video Call"
-                          className="min-h-[38px] min-w-[38px] rounded-xl hover:bg-zinc-100 dark:hover:bg-zinc-800 flex items-center justify-center text-pink-500"
+                          className="min-h-[36px] min-w-[36px] sm:min-h-[38px] sm:min-w-[38px] rounded-xl hover:bg-zinc-100 dark:hover:bg-zinc-800 flex items-center justify-center text-pink-500 touch-manipulation cursor-pointer"
                         >
                           <Video className="w-4 h-4" />
                         </button>
                       </>
                     )}
                     <button
+                      type="button"
                       onClick={() => {
                         setChatSearchOpen((o) => !o);
                         setChatSearchQuery('');
                         setChatSearchIndex(0);
                       }}
                       title="Search in conversation"
-                      className={`min-h-[38px] min-w-[38px] rounded-xl flex items-center justify-center ${
+                      className={`min-h-[36px] min-w-[36px] sm:min-h-[38px] sm:min-w-[38px] rounded-xl flex items-center justify-center touch-manipulation cursor-pointer ${
                         chatSearchOpen ? 'bg-purple-600/15 text-purple-600 dark:text-purple-400' : 'hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-500'
                       }`}
                     >
                       <Search className="w-4 h-4" />
                     </button>
                     <button
+                      type="button"
                       onClick={() => setMediaGalleryOpen((o) => !o)}
                       title="Shared Media Gallery"
-                      className={`min-h-[38px] min-w-[38px] rounded-xl flex items-center justify-center ${
+                      className={`min-h-[36px] min-w-[36px] sm:min-h-[38px] sm:min-w-[38px] rounded-xl flex items-center justify-center touch-manipulation cursor-pointer ${
                         mediaGalleryOpen ? 'bg-purple-600/15 text-purple-600 dark:text-purple-400' : 'hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-500'
                       }`}
                     >
                       <ImageIcon className="w-4 h-4" />
                     </button>
                     <button
+                      type="button"
                       onClick={() => setSettingsOpen(true)}
                       title="Theme, Wallpaper, Mute & Archive"
-                      className="min-h-[38px] min-w-[38px] rounded-xl hover:bg-zinc-100 dark:hover:bg-zinc-800 flex items-center justify-center text-zinc-500"
+                      className="min-h-[36px] min-w-[36px] sm:min-h-[38px] sm:min-w-[38px] rounded-xl hover:bg-zinc-100 dark:hover:bg-zinc-800 flex items-center justify-center text-zinc-500 touch-manipulation cursor-pointer"
                     >
                       <SlidersHorizontal className="w-4 h-4" />
                     </button>
@@ -1504,7 +1516,7 @@ export function MessagesView({
 
             {/* In-Chat Message Search Bar */}
             {chatSearchOpen && (
-              <div className="px-4 py-2 border-b border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/70 flex items-center gap-2 z-10">
+              <div className="px-3 sm:px-4 py-2 border-b border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/70 flex items-center gap-2 z-10 min-w-0">
                 <Search className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
                 <input
                   type="text"
@@ -1515,7 +1527,7 @@ export function MessagesView({
                   }}
                   placeholder="Search messages in this chat..."
                   autoFocus
-                  className="flex-1 bg-transparent text-xs focus:outline-none"
+                  className="flex-1 min-w-0 bg-transparent text-xs focus:outline-none"
                 />
                 {chatSearchQuery.trim() && (
                   <span className="text-[11px] font-mono text-zinc-500 shrink-0">
@@ -1629,7 +1641,7 @@ export function MessagesView({
                   <img
                     src={customWallpaperUrl}
                     alt="Chat wallpaper"
-                    className="fixed lg:absolute inset-0 w-full h-full object-cover opacity-20 pointer-events-none select-none"
+                    className="absolute inset-0 w-full h-full object-cover opacity-20 pointer-events-none select-none"
                   />
                 )}
                 <div className="relative z-[1] space-y-3">
@@ -1888,7 +1900,7 @@ export function MessagesView({
 
             {/* Composer */}
             {!mediaGalleryOpen && (
-              <div className="p-3 border-t border-zinc-200 dark:border-zinc-800 space-y-2 bg-white dark:bg-[#131622]">
+              <div className="p-2.5 sm:p-3 border-t border-zinc-200 dark:border-zinc-800 space-y-2 bg-white dark:bg-[#131622] min-w-0">
                 {activeChatRestriction && (
                   <div className="flex items-center gap-2 text-xs px-3 py-2 rounded-xl bg-amber-500/10 border border-amber-500/25 text-amber-700 dark:text-amber-300">
                     <AlertCircle className="w-4 h-4 shrink-0" />
@@ -2024,11 +2036,11 @@ export function MessagesView({
                     if (!msgText.trim()) return;
                     void sendMessage({ kind: 'text', text: msgText.trim() });
                   }}
-                  className="flex items-center gap-2"
+                  className="flex items-center gap-1.5 sm:gap-2 min-w-0 w-full"
                 >
                   <label
                     title="Share photo, video, audio or document"
-                    className={`min-h-[42px] min-w-[42px] rounded-xl flex items-center justify-center text-zinc-500 ${
+                    className={`min-h-[42px] min-w-[40px] sm:min-w-[42px] shrink-0 rounded-xl flex items-center justify-center text-zinc-500 touch-manipulation ${
                       activeChatRestriction ? 'opacity-40 pointer-events-none' : 'cursor-pointer hover:bg-zinc-100 dark:hover:bg-zinc-800'
                     }`}
                   >
@@ -2049,7 +2061,7 @@ export function MessagesView({
                     disabled={Boolean(activeChatRestriction)}
                     onClick={toggleVoiceRecord}
                     aria-label={recording ? 'Stop voice recording' : 'Record voice message'}
-                    className={`min-h-[42px] px-2.5 rounded-xl flex items-center justify-center gap-1.5 transition-colors disabled:opacity-40 ${
+                    className={`min-h-[42px] min-w-[40px] px-2 sm:px-2.5 shrink-0 rounded-xl flex items-center justify-center gap-1.5 transition-colors disabled:opacity-40 touch-manipulation cursor-pointer ${
                       recording ? 'bg-red-600 text-white' : 'hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-500'
                     }`}
                   >
@@ -2080,13 +2092,13 @@ export function MessagesView({
                         ? 'Recording voice message...'
                         : 'Message...'
                     }
-                    className="flex-1 px-4 py-2.5 rounded-xl bg-zinc-100 dark:bg-zinc-900 text-sm focus:outline-none focus:ring-2 focus:ring-purple-500 disabled:opacity-60"
+                    className="flex-1 min-w-0 w-full px-3 sm:px-4 py-2.5 rounded-xl bg-zinc-100 dark:bg-zinc-900 text-sm focus:outline-none focus:ring-2 focus:ring-purple-500 disabled:opacity-60"
                   />
                   <button
                     type="submit"
                     disabled={Boolean(activeChatRestriction) || (pendingAttachment?.status === 'uploading')}
                     aria-label="Send message"
-                    className="min-h-[42px] min-w-[42px] rounded-xl nexora-gradient text-white flex items-center justify-center hover:opacity-95 disabled:opacity-40"
+                    className="min-h-[42px] min-w-[42px] shrink-0 rounded-xl nexora-gradient text-white flex items-center justify-center hover:opacity-95 disabled:opacity-40 touch-manipulation cursor-pointer"
                   >
                     <Send className="w-4 h-4" />
                   </button>

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Heart,
   MessageCircle,
@@ -109,37 +109,62 @@ export function PostCard({ post, onOpenProfile, onShareToMessage }: PostCardProp
     return unsub;
   }, [commentsOpen, post.id]);
 
+  const likeBusyRef = useRef(false);
+  const saveBusyRef = useRef(false);
+  const menuContainerRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!menuOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (menuContainerRef.current && !menuContainerRef.current.contains(e.target as Node)) {
+        setMenuOpen(false);
+      }
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    return () => document.removeEventListener('pointerdown', onPointerDown);
+  }, [menuOpen]);
+
   const toggleLike = async () => {
-    if (!myUid) return;
+    if (!myUid || likeBusyRef.current) return;
+    likeBusyRef.current = true;
     const likeRef = doc(db, 'posts', post.id, 'likes', myUid);
     const postRef = doc(db, 'posts', post.id);
+    const prevLiked = liked;
     try {
-      if (liked) {
+      if (prevLiked) {
         setLiked(false);
         await deleteDoc(likeRef);
-        await updateDoc(postRef, { likesCount: increment(-1), updatedAt: serverTimestamp() });
+        if (post.likesCount > 0) {
+          await updateDoc(postRef, { likesCount: increment(-1), updatedAt: serverTimestamp() });
+        }
       } else {
         setLiked(true);
-        await setDoc(likeRef, { uid: myUid, createdAt: serverTimestamp() });
-        await updateDoc(postRef, { likesCount: increment(1), updatedAt: serverTimestamp() });
-        if (!isOwner) {
-          await createNotification(
-            post.authorUid,
-            'like',
-            `${myProfile?.displayName || 'Someone'} liked your post`,
-            post.caption.slice(0, 100),
-            post.id
-          );
+        const existingLike = await getDoc(likeRef);
+        if (!existingLike.exists()) {
+          await setDoc(likeRef, { uid: myUid, createdAt: serverTimestamp() });
+          await updateDoc(postRef, { likesCount: increment(1), updatedAt: serverTimestamp() });
+          if (!isOwner) {
+            await createNotification(
+              post.authorUid,
+              'like',
+              `${myProfile?.displayName || 'Someone'} liked your post`,
+              post.caption.slice(0, 100),
+              post.id
+            );
+          }
         }
       }
     } catch (err) {
-      setLiked(!liked);
+      setLiked(prevLiked);
       handleFirestoreError(err, OperationType.WRITE, `posts/${post.id}/likes/${myUid}`);
+    } finally {
+      likeBusyRef.current = false;
     }
   };
 
   const toggleBookmark = async () => {
-    if (!myUid) return;
+    if (!myUid || saveBusyRef.current) return;
+    saveBusyRef.current = true;
     const bmRef = doc(db, 'bookmarks', bookmarkId);
     const postRef = doc(db, 'posts', post.id);
     try {
@@ -150,22 +175,37 @@ export function PostCard({ post, onOpenProfile, onShareToMessage }: PostCardProp
         }
         showToast('Removed from saved posts.', 'info');
       } else {
-        await setDoc(bmRef, {
-          uid: myUid,
-          postId: post.id,
-          collectionName: 'Saved',
-          createdAt: serverTimestamp(),
-        });
-        await updateDoc(postRef, { savesCount: increment(1), updatedAt: serverTimestamp() });
+        const existingBm = await getDoc(bmRef);
+        if (!existingBm.exists()) {
+          await setDoc(bmRef, {
+            uid: myUid,
+            postId: post.id,
+            collectionName: 'Saved',
+            createdAt: serverTimestamp(),
+          });
+          await updateDoc(postRef, { savesCount: increment(1), updatedAt: serverTimestamp() });
+        }
         showToast('Saved to your bookmarks.', 'success');
       }
     } catch (err) {
       handleFirestoreError(err, OperationType.WRITE, `bookmarks/${bookmarkId}`);
+    } finally {
+      saveBusyRef.current = false;
     }
   };
 
   const handleRepost = async () => {
     if (!myUid) return;
+    const cleanTrack = post.musicTrack?.trackId
+      ? {
+          trackId: String(post.musicTrack.trackId).slice(0, 64),
+          title: String(post.musicTrack.title || 'Track').slice(0, 160),
+          artist: String(post.musicTrack.artist || 'Artist').slice(0, 160),
+          ...(post.musicTrack.artworkUrl ? { artworkUrl: String(post.musicTrack.artworkUrl).slice(0, 500) } : {}),
+          ...(post.musicTrack.previewUrl ? { previewUrl: String(post.musicTrack.previewUrl).slice(0, 500) } : {}),
+          ...(post.musicTrack.region ? { region: String(post.musicTrack.region).slice(0, 40) } : {}),
+        }
+      : null;
     try {
       await addDoc(collection(db, 'posts'), {
         authorUid: myUid,
@@ -176,7 +216,7 @@ export function PostCard({ post, onOpenProfile, onShareToMessage }: PostCardProp
         location: post.location || '',
         hashtags: post.hashtags || [],
         mentions: post.mentions || [],
-        musicTrack: post.musicTrack || null,
+        musicTrack: cleanTrack,
         privacy: 'public',
         isDraft: false,
         repostOfId: post.id,
@@ -356,17 +396,17 @@ export function PostCard({ post, onOpenProfile, onShareToMessage }: PostCardProp
           </div>
         </div>
 
-        <div className="relative">
+        <div ref={menuContainerRef} className="relative shrink-0">
           <button
+            type="button"
             onClick={() => setMenuOpen((o) => !o)}
             aria-label="Post options"
-            className="min-h-[40px] min-w-[40px] rounded-xl hover:bg-zinc-100 dark:hover:bg-zinc-800 flex items-center justify-center text-zinc-500"
+            className="min-h-[40px] min-w-[40px] rounded-xl hover:bg-zinc-100 dark:hover:bg-zinc-800 flex items-center justify-center text-zinc-500 cursor-pointer touch-manipulation"
           >
             <MoreHorizontal className="w-5 h-5" />
           </button>
           {menuOpen && (
             <div
-              onMouseLeave={() => setMenuOpen(false)}
               className="absolute right-0 mt-1 w-48 rounded-2xl bg-white dark:bg-[#191D2D] border border-zinc-200 dark:border-zinc-700 shadow-xl py-1.5 z-20 text-xs font-medium"
             >
               {isOwner && (
@@ -570,37 +610,41 @@ export function PostCard({ post, onOpenProfile, onShareToMessage }: PostCardProp
       )}
 
       {/* Action Bar */}
-      <div className="px-3 sm:px-4 py-2 border-t border-zinc-100 dark:border-zinc-800/80 flex items-center justify-between gap-1">
-        <div className="flex items-center gap-1">
+      <div className="px-2 sm:px-4 py-2 border-t border-zinc-100 dark:border-zinc-800/80 flex items-center justify-between gap-1 min-w-0">
+        <div className="flex items-center gap-0.5 sm:gap-1 min-w-0">
           <button
+            type="button"
             onClick={toggleLike}
-            className={`min-h-[42px] px-3 rounded-xl inline-flex items-center gap-1.5 text-xs font-semibold transition-colors ${
+            className={`min-h-[42px] px-2 sm:px-3 rounded-xl inline-flex items-center gap-1 sm:gap-1.5 text-xs font-semibold transition-colors cursor-pointer touch-manipulation ${
               liked
                 ? 'text-pink-500 bg-pink-500/10'
                 : 'text-zinc-600 dark:text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800'
             }`}
           >
-            <Heart className={`w-4 h-4 ${liked ? 'fill-pink-500' : ''}`} />
+            <Heart className={`w-4 h-4 shrink-0 ${liked ? 'fill-pink-500' : ''}`} />
             <span className="tabular-nums">{post.likesCount}</span>
           </button>
 
           <button
+            type="button"
             onClick={() => setCommentsOpen((o) => !o)}
-            className="min-h-[42px] px-3 rounded-xl inline-flex items-center gap-1.5 text-xs font-semibold text-zinc-600 dark:text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-colors"
+            className="min-h-[42px] px-2 sm:px-3 rounded-xl inline-flex items-center gap-1 sm:gap-1.5 text-xs font-semibold text-zinc-600 dark:text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-colors cursor-pointer touch-manipulation"
           >
-            <MessageCircle className="w-4 h-4" />
+            <MessageCircle className="w-4 h-4 shrink-0" />
             <span className="tabular-nums">{post.commentsCount}</span>
           </button>
 
           <button
+            type="button"
             onClick={handleRepost}
-            className="min-h-[42px] px-3 rounded-xl inline-flex items-center gap-1.5 text-xs font-semibold text-zinc-600 dark:text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-colors"
+            className="min-h-[42px] px-2 sm:px-3 rounded-xl inline-flex items-center gap-1 sm:gap-1.5 text-xs font-semibold text-zinc-600 dark:text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-colors cursor-pointer touch-manipulation"
           >
-            <Repeat2 className="w-4 h-4" />
+            <Repeat2 className="w-4 h-4 shrink-0" />
             <span className="tabular-nums">{post.repostsCount}</span>
           </button>
 
           <button
+            type="button"
             onClick={() => {
               if (onShareToMessage) {
                 onShareToMessage(post);
@@ -609,17 +653,18 @@ export function PostCard({ post, onOpenProfile, onShareToMessage }: PostCardProp
                 showToast('Post link copied.', 'success');
               }
             }}
-            className="min-h-[42px] px-3 rounded-xl inline-flex items-center gap-1.5 text-xs font-semibold text-zinc-600 dark:text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-colors"
+            className="min-h-[42px] px-2 sm:px-3 rounded-xl inline-flex items-center gap-1 text-xs font-semibold text-zinc-600 dark:text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-colors cursor-pointer touch-manipulation"
             aria-label="Share post"
           >
-            <Share2 className="w-4 h-4" />
+            <Share2 className="w-4 h-4 shrink-0" />
           </button>
         </div>
 
         <button
+          type="button"
           onClick={toggleBookmark}
           aria-label="Save post"
-          className={`min-h-[42px] min-w-[42px] rounded-xl flex items-center justify-center transition-colors ${
+          className={`min-h-[42px] min-w-[42px] shrink-0 rounded-xl flex items-center justify-center transition-colors cursor-pointer touch-manipulation ${
             isSaved
               ? 'text-purple-600 dark:text-purple-400 bg-purple-600/10'
               : 'text-zinc-600 dark:text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800'
@@ -677,19 +722,19 @@ export function PostCard({ post, onOpenProfile, onShareToMessage }: PostCardProp
               e.preventDefault();
               handleAddComment();
             }}
-            className="flex items-center gap-2"
+            className="flex items-center gap-2 min-w-0 w-full"
           >
             <input
               type="text"
               value={commentText}
               onChange={(e) => setCommentText(e.target.value)}
               placeholder={replyTo ? 'Write a reply...' : 'Add a comment...'}
-              className="flex-1 px-3.5 py-2 rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-sm focus:outline-none focus:ring-2 focus:ring-purple-500"
+              className="flex-1 min-w-0 w-full px-3 sm:px-3.5 py-2 rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-sm focus:outline-none focus:ring-2 focus:ring-purple-500"
             />
             <button
               type="submit"
               aria-label="Send comment"
-              className="min-h-[40px] min-w-[40px] rounded-xl nexora-gradient text-white flex items-center justify-center"
+              className="shrink-0 min-h-[42px] min-w-[42px] rounded-xl nexora-gradient text-white flex items-center justify-center cursor-pointer touch-manipulation"
             >
               <Send className="w-4 h-4" />
             </button>

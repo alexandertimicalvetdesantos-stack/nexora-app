@@ -1052,21 +1052,44 @@ function InnerGoogleMapsExperience({ focusLat, focusLng, focusLabel }: InnerMapP
   );
 }
 
-export default function GoogleMapsModule({ focusCoords }: { focusCoords?: FocusCoords | null }) {
-  const apiKey = import.meta.env.VITE_GOOGLE_MAPS_API_KEY as string | undefined;
+function isValidMapsClientKey(key: string): boolean {
+  if (!key) return false;
+  const upper = key.toUpperCase();
+  if (
+    upper === 'MY_GOOGLE_MAPS_API_KEY' ||
+    upper.startsWith('YOUR_') ||
+    upper.includes('REPLACE_WITH')
+  ) {
+    return false;
+  }
+  return true;
+}
 
-  if (!apiKey) {
+export default function GoogleMapsModule({ focusCoords }: { focusCoords?: FocusCoords | null }) {
+  const apiKey = (import.meta.env.VITE_GOOGLE_MAPS_API_KEY as string | undefined)?.trim() || '';
+  const [mapsUnavailable, setMapsUnavailable] = useState(false);
+
+  useEffect(() => {
+    const onQuotaOrAuth = () => setMapsUnavailable(true);
+    window.addEventListener('gmp-quota-exceeded', onQuotaOrAuth);
+    return () => window.removeEventListener('gmp-quota-exceeded', onQuotaOrAuth);
+  }, []);
+
+  if (!isValidMapsClientKey(apiKey) || mapsUnavailable) {
     return (
-      <div className="rounded-3xl border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 p-6 text-center space-y-2">
-        <AlertTriangle className="w-8 h-8 text-amber-500 mx-auto" />
-        <h3 className="text-base font-bold text-slate-900 dark:text-white">
-          Google Maps API key not configured
-        </h3>
-        <p className="text-xs text-slate-600 dark:text-slate-300 max-w-md mx-auto">
-          Set <code className="font-mono font-semibold">VITE_GOOGLE_MAPS_API_KEY</code> in your
-          environment secrets and restart the server to activate interactive Google Maps, search,
-          traffic, and route directions.
-        </p>
+      <div className="rounded-2xl border border-amber-200/80 dark:border-amber-800/60 bg-amber-50/70 dark:bg-amber-950/25 px-4 py-3 flex items-start gap-2.5 text-xs text-amber-900 dark:text-amber-100">
+        <MapPin className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+        <div className="min-w-0 leading-relaxed">
+          <span className="font-semibold">Maps preview paused:</span>{' '}
+          {mapsUnavailable
+            ? 'Google Maps needs an active billing-enabled key right now.'
+            : (
+              <>
+                add <code className="font-mono">VITE_GOOGLE_MAPS_API_KEY</code> in your environment settings to enable interactive maps.
+              </>
+            )}{' '}
+          All other Global Explore tools continue working normally.
+        </div>
       </div>
     );
   }

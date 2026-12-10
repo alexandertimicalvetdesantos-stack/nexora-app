@@ -103,7 +103,7 @@ export function OfflineIndicator() {
   if (isOnline) return null;
 
   return (
-    <div className="fixed bottom-20 lg:bottom-4 left-4 z-50 inline-flex items-center gap-2 rounded-xl bg-amber-500 px-3 py-1.5 text-xs font-semibold text-white shadow-lg">
+    <div className="fixed top-14 lg:top-auto lg:bottom-4 left-3 sm:left-4 z-30 pointer-events-none inline-flex items-center gap-2 rounded-xl bg-amber-500 px-3 py-1.5 text-xs font-semibold text-white shadow-lg">
       <WifiOff className="w-3.5 h-3.5 shrink-0" />
       <span>Offline — using cached app shell</span>
     </div>

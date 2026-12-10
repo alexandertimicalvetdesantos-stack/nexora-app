@@ -243,10 +243,11 @@ export function ExploreView({
           <h2 className="text-sm font-semibold mb-2.5">Members ({matchedUsers.length})</h2>
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             {matchedUsers.map((p) => (
-              <div
+              <button
+                type="button"
                 key={p.uid}
                 onClick={() => onOpenProfile(p.uid)}
-                className="cursor-pointer rounded-2xl bg-white dark:bg-[#131622] border border-zinc-200 dark:border-zinc-800 p-3.5 flex items-center gap-3 hover:border-purple-500/40 transition-colors"
+                className="cursor-pointer touch-manipulation text-left w-full rounded-2xl bg-white dark:bg-[#131622] border border-zinc-200 dark:border-zinc-800 p-3.5 flex items-center gap-3 hover:border-purple-500/40 transition-colors"
               >
                 <Avatar src={p.photoURL} name={p.displayName} size="md" showStatus isOnline={onlineUids.has(p.uid)} />
                 <div className="min-w-0">
@@ -257,7 +258,7 @@ export function ExploreView({
                     @{p.username} · {p.friendsCount} friends
                   </p>
                 </div>
-              </div>
+              </button>
             ))}
           </div>
         </section>
@@ -632,8 +633,16 @@ export function CommunitiesView({
 
   const handleJoinPublic = async (c: CommunityDoc) => {
     if (!myUid || c.privacy !== 'public') return;
+    const memberRef = doc(db, 'communities', c.id, 'members', myUid);
     try {
-      await setDoc(doc(db, 'communities', c.id, 'members', myUid), {
+      const existingSnap = await getDoc(memberRef);
+      if (existingSnap.exists()) {
+        const existingRole = (existingSnap.data()?.role || 'member') as 'owner' | 'admin' | 'member';
+        setMyJoinedMap((prev) => ({ ...prev, [c.id]: existingRole }));
+        showToast(`You are already a member of ${c.name}.`, 'info');
+        return;
+      }
+      await setDoc(memberRef, {
         uid: myUid,
         role: 'member',
         joinedAt: serverTimestamp(),

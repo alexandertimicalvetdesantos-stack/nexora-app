@@ -195,8 +195,12 @@ export function FriendsView({ onOpenProfile, onStartChat }: FriendsViewProps) {
               {searchDirectory.map((p) => {
                 const st = getFriendshipStatus(p.uid);
                 return (
-                  <div key={p.uid} className="rounded-2xl bg-zinc-50 dark:bg-zinc-900/60 p-3 flex items-center justify-between gap-2.5">
-                    <div onClick={() => onOpenProfile(p.uid)} className="flex items-center gap-2.5 min-w-0 cursor-pointer">
+                  <div key={p.uid} className="rounded-2xl bg-zinc-50 dark:bg-zinc-900/60 p-3 flex flex-wrap items-center justify-between gap-2.5 min-w-0">
+                    <button
+                      type="button"
+                      onClick={() => onOpenProfile(p.uid)}
+                      className="flex items-center gap-2.5 min-w-0 flex-1 basis-[175px] text-left cursor-pointer touch-manipulation"
+                    >
                       <Avatar src={p.photoURL} name={p.displayName} size="md" showStatus isOnline={onlineUids.has(p.uid)} />
                       <div className="min-w-0">
                         <p className="text-sm font-semibold truncate flex items-center gap-1">
@@ -204,20 +208,22 @@ export function FriendsView({ onOpenProfile, onStartChat }: FriendsViewProps) {
                         </p>
                         <p className="text-xs text-zinc-500 truncate">@{p.username} · {renderMutuals(p.uid)}</p>
                       </div>
-                    </div>
-                    <div className="flex items-center gap-1.5 shrink-0">
+                    </button>
+                    <div className="flex flex-wrap items-center gap-1.5 shrink-0">
                       {st === 'NONE' && (
                         <button
+                          type="button"
                           onClick={() => sendFriendRequest(p.uid)}
-                          className="px-3 py-1.5 rounded-xl nexora-gradient text-white text-xs font-semibold inline-flex items-center gap-1"
+                          className="min-h-[36px] px-3 py-1.5 rounded-xl nexora-gradient text-white text-xs font-semibold inline-flex items-center gap-1 touch-manipulation cursor-pointer"
                         >
                           <UserPlus className="w-3.5 h-3.5" /> Add Friend
                         </button>
                       )}
                       {st === 'REQUEST_SENT' && (
                         <button
+                          type="button"
                           onClick={() => cancelFriendRequest(p.uid)}
-                          className="px-3 py-1.5 rounded-xl border border-zinc-300 dark:border-zinc-700 text-xs font-semibold hover:bg-zinc-200/60 dark:hover:bg-zinc-800"
+                          className="min-h-[36px] px-3 py-1.5 rounded-xl border border-zinc-300 dark:border-zinc-700 text-xs font-semibold hover:bg-zinc-200/60 dark:hover:bg-zinc-800 touch-manipulation cursor-pointer"
                         >
                           Cancel Request
                         </button>
@@ -225,14 +231,16 @@ export function FriendsView({ onOpenProfile, onStartChat }: FriendsViewProps) {
                       {st === 'REQUEST_RECEIVED' && (
                         <>
                           <button
+                            type="button"
                             onClick={() => acceptFriendRequest(p.uid)}
-                            className="px-2.5 py-1.5 rounded-xl nexora-gradient text-white text-xs font-semibold"
+                            className="min-h-[36px] px-2.5 py-1.5 rounded-xl nexora-gradient text-white text-xs font-semibold touch-manipulation cursor-pointer"
                           >
                             Accept
                           </button>
                           <button
+                            type="button"
                             onClick={() => rejectFriendRequest(p.uid)}
-                            className="px-2.5 py-1.5 rounded-xl border border-zinc-300 dark:border-zinc-700 text-xs font-semibold"
+                            className="min-h-[36px] px-2.5 py-1.5 rounded-xl border border-zinc-300 dark:border-zinc-700 text-xs font-semibold touch-manipulation cursor-pointer"
                           >
                             Reject
                           </button>
@@ -240,16 +248,18 @@ export function FriendsView({ onOpenProfile, onStartChat }: FriendsViewProps) {
                       )}
                       {st === 'FRIENDS' && (
                         <button
+                          type="button"
                           onClick={() => removeFriend(p.uid)}
-                          className="px-3 py-1.5 rounded-xl border border-zinc-300 dark:border-zinc-700 text-xs font-semibold hover:border-red-500/40 hover:text-red-500"
+                          className="min-h-[36px] px-3 py-1.5 rounded-xl border border-zinc-300 dark:border-zinc-700 text-xs font-semibold hover:border-red-500/40 hover:text-red-500 touch-manipulation cursor-pointer"
                         >
                           Unfriend
                         </button>
                       )}
                       {st === 'BLOCKED' && (
                         <button
+                          type="button"
                           onClick={() => unblockUser(p.uid)}
-                          className="px-3 py-1.5 rounded-xl bg-red-600/10 text-red-600 text-xs font-semibold"
+                          className="min-h-[36px] px-3 py-1.5 rounded-xl bg-red-600/10 text-red-600 text-xs font-semibold touch-manipulation cursor-pointer"
                         >
                           Unblock
                         </button>
@@ -280,11 +290,12 @@ export function FriendsView({ onOpenProfile, onStartChat }: FriendsViewProps) {
               return (
                 <div
                   key={p.uid}
-                  className="rounded-2xl bg-white dark:bg-[#131622] border border-zinc-200 dark:border-zinc-800 p-4 flex items-center justify-between gap-3"
+                  className="rounded-2xl bg-white dark:bg-[#131622] border border-zinc-200 dark:border-zinc-800 p-3.5 sm:p-4 flex flex-wrap items-center justify-between gap-3 min-w-0"
                 >
-                  <div
+                  <button
+                    type="button"
                     onClick={() => onOpenProfile(p.uid)}
-                    className="flex items-center gap-3 min-w-0 cursor-pointer"
+                    className="flex items-center gap-3 min-w-0 flex-1 basis-[185px] text-left cursor-pointer touch-manipulation"
                   >
                     <Avatar src={p.photoURL} name={p.displayName} size="lg" showStatus isOnline={isOnline} />
                     <div className="min-w-0">
@@ -296,33 +307,37 @@ export function FriendsView({ onOpenProfile, onStartChat }: FriendsViewProps) {
                         {isOnline ? 'Active now' : formatLastSeen(lastSeenMap[p.uid])}
                       </p>
                     </div>
-                  </div>
-                  <div className="flex items-center gap-1 shrink-0">
+                  </button>
+                  <div className="flex flex-wrap items-center gap-1 shrink-0">
                     <button
+                      type="button"
                       onClick={() => onStartChat(p.uid)}
                       title="Message"
-                      className="min-h-[38px] min-w-[38px] rounded-xl bg-zinc-100 dark:bg-zinc-800 hover:bg-purple-600 hover:text-white flex items-center justify-center transition-colors"
+                      className="min-h-[38px] min-w-[38px] rounded-xl bg-zinc-100 dark:bg-zinc-800 hover:bg-purple-600 hover:text-white flex items-center justify-center transition-colors touch-manipulation cursor-pointer"
                     >
                       <MessageSquare className="w-4 h-4" />
                     </button>
                     <button
+                      type="button"
                       onClick={() => startCall(p.uid, 'audio')}
                       title="Audio Call"
-                      className="min-h-[38px] min-w-[38px] rounded-xl bg-zinc-100 dark:bg-zinc-800 hover:bg-pink-500 hover:text-white flex items-center justify-center transition-colors"
+                      className="min-h-[38px] min-w-[38px] rounded-xl bg-zinc-100 dark:bg-zinc-800 hover:bg-pink-500 hover:text-white flex items-center justify-center transition-colors touch-manipulation cursor-pointer"
                     >
                       <Phone className="w-4 h-4" />
                     </button>
                     <button
+                      type="button"
                       onClick={() => startCall(p.uid, 'video')}
                       title="Video Call"
-                      className="min-h-[38px] min-w-[38px] rounded-xl bg-zinc-100 dark:bg-zinc-800 hover:bg-orange-500 hover:text-white flex items-center justify-center transition-colors"
+                      className="min-h-[38px] min-w-[38px] rounded-xl bg-zinc-100 dark:bg-zinc-800 hover:bg-orange-500 hover:text-white flex items-center justify-center transition-colors touch-manipulation cursor-pointer"
                     >
                       <Video className="w-4 h-4" />
                     </button>
                     <button
+                      type="button"
                       onClick={() => removeFriend(p.uid)}
                       title="Unfriend"
-                      className="min-h-[38px] px-2.5 rounded-xl border border-zinc-200 dark:border-zinc-700 hover:bg-red-500/10 hover:border-red-500/40 text-zinc-600 dark:text-zinc-300 hover:text-red-500 text-xs font-semibold inline-flex items-center gap-1 transition-colors"
+                      className="min-h-[38px] px-2.5 rounded-xl border border-zinc-200 dark:border-zinc-700 hover:bg-red-500/10 hover:border-red-500/40 text-zinc-600 dark:text-zinc-300 hover:text-red-500 text-xs font-semibold inline-flex items-center gap-1 transition-colors touch-manipulation cursor-pointer"
                     >
                       <UserX className="w-3.5 h-3.5" /> Unfriend
                     </button>
@@ -352,25 +367,31 @@ export function FriendsView({ onOpenProfile, onStartChat }: FriendsViewProps) {
                   return (
                     <div
                       key={r.id}
-                      className="rounded-2xl bg-white dark:bg-[#131622] border border-zinc-200 dark:border-zinc-800 p-4 flex items-center justify-between gap-3"
+                      className="rounded-2xl bg-white dark:bg-[#131622] border border-zinc-200 dark:border-zinc-800 p-3.5 sm:p-4 flex flex-wrap items-center justify-between gap-3 min-w-0"
                     >
-                      <div onClick={() => onOpenProfile(r.fromUid)} className="flex items-center gap-3 min-w-0 cursor-pointer">
+                      <button
+                        type="button"
+                        onClick={() => onOpenProfile(r.fromUid)}
+                        className="flex items-center gap-3 min-w-0 flex-1 basis-[175px] text-left cursor-pointer touch-manipulation"
+                      >
                         <Avatar src={p?.photoURL} name={p?.displayName} size="md" showStatus isOnline={onlineUids.has(r.fromUid)} />
                         <div className="min-w-0">
                           <p className="text-sm font-semibold truncate">{p?.displayName || 'Member'}</p>
                           <p className="text-xs text-zinc-500 truncate">{renderMutuals(r.fromUid)} · {formatRelativeTime(r.createdAt)}</p>
                         </div>
-                      </div>
+                      </button>
                       <div className="flex items-center gap-2 shrink-0">
                         <button
+                          type="button"
                           onClick={() => acceptFriendRequest(r.fromUid)}
-                          className="px-3.5 py-2 rounded-xl nexora-gradient text-white text-xs font-semibold inline-flex items-center gap-1"
+                          className="min-h-[38px] px-3.5 py-2 rounded-xl nexora-gradient text-white text-xs font-semibold inline-flex items-center gap-1 touch-manipulation cursor-pointer"
                         >
                           <Check className="w-3.5 h-3.5" /> Accept
                         </button>
                         <button
+                          type="button"
                           onClick={() => rejectFriendRequest(r.fromUid)}
-                          className="px-3.5 py-2 rounded-xl border border-zinc-200 dark:border-zinc-700 text-xs font-semibold hover:bg-zinc-100 dark:hover:bg-zinc-800 inline-flex items-center gap-1"
+                          className="min-h-[38px] px-3.5 py-2 rounded-xl border border-zinc-200 dark:border-zinc-700 text-xs font-semibold hover:bg-zinc-100 dark:hover:bg-zinc-800 inline-flex items-center gap-1 touch-manipulation cursor-pointer"
                         >
                           <X className="w-3.5 h-3.5" /> Reject
                         </button>
@@ -397,18 +418,23 @@ export function FriendsView({ onOpenProfile, onStartChat }: FriendsViewProps) {
                   return (
                     <div
                       key={r.id}
-                      className="rounded-2xl bg-white dark:bg-[#131622] border border-zinc-200 dark:border-zinc-800 p-4 flex items-center justify-between gap-3"
+                      className="rounded-2xl bg-white dark:bg-[#131622] border border-zinc-200 dark:border-zinc-800 p-3.5 sm:p-4 flex flex-wrap items-center justify-between gap-3 min-w-0"
                     >
-                      <div onClick={() => onOpenProfile(r.toUid)} className="flex items-center gap-3 min-w-0 cursor-pointer">
+                      <button
+                        type="button"
+                        onClick={() => onOpenProfile(r.toUid)}
+                        className="flex items-center gap-3 min-w-0 flex-1 basis-[175px] text-left cursor-pointer touch-manipulation"
+                      >
                         <Avatar src={p?.photoURL} name={p?.displayName} size="md" showStatus isOnline={onlineUids.has(r.toUid)} />
                         <div className="min-w-0">
                           <p className="text-sm font-semibold truncate">{p?.displayName || 'Member'}</p>
                           <p className="text-xs text-zinc-500 truncate">Request sent · {formatRelativeTime(r.updatedAt)}</p>
                         </div>
-                      </div>
+                      </button>
                       <button
+                        type="button"
                         onClick={() => cancelFriendRequest(r.toUid)}
-                        className="px-3.5 py-2 rounded-xl border border-zinc-200 dark:border-zinc-700 text-xs font-semibold hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                        className="min-h-[38px] px-3.5 py-2 rounded-xl border border-zinc-200 dark:border-zinc-700 text-xs font-semibold hover:bg-zinc-100 dark:hover:bg-zinc-800 shrink-0 touch-manipulation cursor-pointer"
                       >
                         Cancel Request
                       </button>
@@ -434,9 +460,13 @@ export function FriendsView({ onOpenProfile, onStartChat }: FriendsViewProps) {
             {suggestions.map((p) => (
               <div
                 key={p.uid}
-                className="rounded-2xl bg-white dark:bg-[#131622] border border-zinc-200 dark:border-zinc-800 p-4 flex items-center justify-between gap-3"
+                className="rounded-2xl bg-white dark:bg-[#131622] border border-zinc-200 dark:border-zinc-800 p-3.5 sm:p-4 flex flex-wrap items-center justify-between gap-3 min-w-0"
               >
-                <div onClick={() => onOpenProfile(p.uid)} className="flex items-center gap-3 min-w-0 cursor-pointer">
+                <button
+                  type="button"
+                  onClick={() => onOpenProfile(p.uid)}
+                  className="flex items-center gap-3 min-w-0 flex-1 basis-[175px] text-left cursor-pointer touch-manipulation"
+                >
                   <Avatar src={p.photoURL} name={p.displayName} size="lg" showStatus isOnline={onlineUids.has(p.uid)} />
                   <div className="min-w-0">
                     <p className="text-sm font-semibold truncate flex items-center gap-1">
@@ -445,18 +475,20 @@ export function FriendsView({ onOpenProfile, onStartChat }: FriendsViewProps) {
                     <p className="text-xs text-zinc-500 truncate">@{p.username}</p>
                     <p className="text-[11px] text-zinc-400 mt-0.5">{renderMutuals(p.uid)}</p>
                   </div>
-                </div>
+                </button>
                 <div className="flex items-center gap-1.5 shrink-0">
                   <button
+                    type="button"
                     onClick={() => sendFriendRequest(p.uid)}
-                    className="px-3.5 py-2 rounded-xl nexora-gradient text-white text-xs font-semibold inline-flex items-center gap-1.5 hover:opacity-95"
+                    className="min-h-[38px] px-3.5 py-2 rounded-xl nexora-gradient text-white text-xs font-semibold inline-flex items-center gap-1.5 hover:opacity-95 touch-manipulation cursor-pointer"
                   >
                     <UserPlus className="w-3.5 h-3.5" /> Add Friend
                   </button>
                   <button
+                    type="button"
                     onClick={() => blockUser(p.uid, 'block')}
                     title="Block user"
-                    className="min-h-[36px] min-w-[36px] rounded-xl text-zinc-400 hover:text-red-500 hover:bg-red-500/10 flex items-center justify-center"
+                    className="min-h-[38px] min-w-[38px] rounded-xl text-zinc-400 hover:text-red-500 hover:bg-red-500/10 flex items-center justify-center touch-manipulation cursor-pointer"
                   >
                     <Ban className="w-4 h-4" />
                   </button>
@@ -481,15 +513,23 @@ export function FriendsView({ onOpenProfile, onStartChat }: FriendsViewProps) {
             ) : (
               <div className="space-y-2">
                 {onlineFriends.map((p) => (
-                  <div key={p.uid} className="rounded-2xl bg-white dark:bg-[#131622] border border-zinc-200 dark:border-zinc-800 p-3.5 flex items-center justify-between">
-                    <div onClick={() => onOpenProfile(p.uid)} className="flex items-center gap-3 cursor-pointer">
+                  <div key={p.uid} className="rounded-2xl bg-white dark:bg-[#131622] border border-zinc-200 dark:border-zinc-800 p-3.5 flex flex-wrap items-center justify-between gap-2.5 min-w-0">
+                    <button
+                      type="button"
+                      onClick={() => onOpenProfile(p.uid)}
+                      className="flex items-center gap-3 min-w-0 flex-1 basis-[175px] text-left cursor-pointer touch-manipulation"
+                    >
                       <Avatar src={p.photoURL} name={p.displayName} size="md" showStatus isOnline />
-                      <div>
-                        <p className="text-sm font-semibold">{p.displayName}</p>
+                      <div className="min-w-0">
+                        <p className="text-sm font-semibold truncate">{p.displayName}</p>
                         <p className="text-xs text-pink-500">Active now</p>
                       </div>
-                    </div>
-                    <button onClick={() => onStartChat(p.uid)} className="px-3 py-1.5 rounded-xl bg-zinc-100 dark:bg-zinc-800 text-xs font-semibold">
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onStartChat(p.uid)}
+                      className="min-h-[36px] px-3 py-1.5 rounded-xl bg-zinc-100 dark:bg-zinc-800 text-xs font-semibold shrink-0 touch-manipulation cursor-pointer"
+                    >
                       Message
                     </button>
                   </div>
@@ -509,15 +549,23 @@ export function FriendsView({ onOpenProfile, onStartChat }: FriendsViewProps) {
             ) : (
               <div className="space-y-2">
                 {offlineFriends.map((p) => (
-                  <div key={p.uid} className="rounded-2xl bg-white dark:bg-[#131622] border border-zinc-200 dark:border-zinc-800 p-3.5 flex items-center justify-between">
-                    <div onClick={() => onOpenProfile(p.uid)} className="flex items-center gap-3 cursor-pointer">
+                  <div key={p.uid} className="rounded-2xl bg-white dark:bg-[#131622] border border-zinc-200 dark:border-zinc-800 p-3.5 flex flex-wrap items-center justify-between gap-2.5 min-w-0">
+                    <button
+                      type="button"
+                      onClick={() => onOpenProfile(p.uid)}
+                      className="flex items-center gap-3 min-w-0 flex-1 basis-[175px] text-left cursor-pointer touch-manipulation"
+                    >
                       <Avatar src={p.photoURL} name={p.displayName} size="md" showStatus isOnline={false} />
-                      <div>
-                        <p className="text-sm font-semibold">{p.displayName}</p>
-                        <p className="text-xs text-zinc-500">{formatLastSeen(lastSeenMap[p.uid])}</p>
+                      <div className="min-w-0">
+                        <p className="text-sm font-semibold truncate">{p.displayName}</p>
+                        <p className="text-xs text-zinc-500 truncate">{formatLastSeen(lastSeenMap[p.uid])}</p>
                       </div>
-                    </div>
-                    <button onClick={() => onStartChat(p.uid)} className="px-3 py-1.5 rounded-xl bg-zinc-100 dark:bg-zinc-800 text-xs font-semibold">
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onStartChat(p.uid)}
+                      className="min-h-[36px] px-3 py-1.5 rounded-xl bg-zinc-100 dark:bg-zinc-800 text-xs font-semibold shrink-0 touch-manipulation cursor-pointer"
+                    >
                       Message
                     </button>
                   </div>

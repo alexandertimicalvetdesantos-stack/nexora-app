@@ -816,13 +816,13 @@ function NexoraShell() {
 
       {/* Global Mini Music Preview Player */}
       {playingTrack && (
-        <div className="fixed bottom-[68px] lg:bottom-4 right-4 z-30 flex items-center gap-3 px-3.5 py-2 rounded-2xl bg-zinc-950 text-white shadow-2xl border border-white/10 max-w-xs">
+        <div className="fixed top-14 lg:top-auto lg:bottom-4 right-3 sm:right-4 z-30 flex items-center gap-2.5 sm:gap-3 px-3 py-2 rounded-2xl bg-zinc-950/95 backdrop-blur-sm text-white shadow-2xl border border-white/10 max-w-[260px] sm:max-w-xs">
           {playingTrack.artworkUrl && (
             <img
               src={playingTrack.artworkUrl}
               alt={playingTrack.title}
               referrerPolicy="no-referrer"
-              className="w-9 h-9 rounded-lg object-cover shrink-0"
+              className="w-8 h-8 sm:w-9 sm:h-9 rounded-lg object-cover shrink-0"
             />
           )}
           <div className="min-w-0 flex-1">
@@ -830,15 +830,17 @@ function NexoraShell() {
             <p className="text-[10px] text-zinc-400 truncate">{playingTrack.artist}</p>
           </div>
           <button
+            type="button"
             onClick={() => playTrackPreview(playingTrack)}
-            className="p-1.5 rounded-lg bg-white/15 hover:bg-white/25"
+            className="p-1.5 rounded-lg bg-white/15 hover:bg-white/25 shrink-0 cursor-pointer"
             aria-label={isTrackPlaying ? 'Pause' : 'Play'}
           >
             {isTrackPlaying ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
           </button>
           <button
+            type="button"
             onClick={stopTrackPreview}
-            className="p-1 text-zinc-400 hover:text-white"
+            className="p-1 text-zinc-400 hover:text-white shrink-0 cursor-pointer"
             aria-label="Close music player"
           >
             <X className="w-3.5 h-3.5" />

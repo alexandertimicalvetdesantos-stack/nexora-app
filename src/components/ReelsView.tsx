@@ -23,6 +23,7 @@ import {
   collection,
   addDoc,
   doc,
+  getDoc,
   setDoc,
   deleteDoc,
   updateDoc,
@@ -144,16 +145,30 @@ export function ReelsView({ onOpenProfile }: { onOpenProfile: (uid: string) => v
 
   const handleLike = async (reel: PostDoc) => {
     if (!myUid) return;
+    const likeRef = doc(db, 'posts', reel.id, 'likes', myUid);
+    const postRef = doc(db, 'posts', reel.id);
     try {
-      await setDoc(doc(db, 'posts', reel.id, 'likes', myUid), {
-        uid: myUid,
-        createdAt: serverTimestamp(),
-      });
-      await updateDoc(doc(db, 'posts', reel.id), {
-        likesCount: increment(1),
-        updatedAt: serverTimestamp(),
-      });
-      showToast('Liked reel.', 'success');
+      const existing = await getDoc(likeRef);
+      if (existing.exists()) {
+        await deleteDoc(likeRef);
+        if (reel.likesCount > 0) {
+          await updateDoc(postRef, {
+            likesCount: increment(-1),
+            updatedAt: serverTimestamp(),
+          });
+        }
+        showToast('Removed like.', 'info');
+      } else {
+        await setDoc(likeRef, {
+          uid: myUid,
+          createdAt: serverTimestamp(),
+        });
+        await updateDoc(postRef, {
+          likesCount: increment(1),
+          updatedAt: serverTimestamp(),
+        });
+        showToast('Liked reel.', 'success');
+      }
     } catch (err) {
       handleFirestoreError(err, OperationType.WRITE, `posts/${reel.id}/likes/${myUid}`);
     }
@@ -162,22 +177,32 @@ export function ReelsView({ onOpenProfile }: { onOpenProfile: (uid: string) => v
   const handleSave = async (reel: PostDoc) => {
     if (!myUid) return;
     const id = `${myUid}__${reel.id}`;
+    const bmRef = doc(db, 'bookmarks', id);
     const exists = bookmarks.some((b) => b.id === id);
     try {
       if (exists) {
-        await deleteDoc(doc(db, 'bookmarks', id));
+        await deleteDoc(bmRef);
+        if (reel.savesCount > 0) {
+          await updateDoc(doc(db, 'posts', reel.id), {
+            savesCount: increment(-1),
+            updatedAt: serverTimestamp(),
+          });
+        }
         showToast('Removed from saved.', 'info');
       } else {
-        await setDoc(doc(db, 'bookmarks', id), {
-          uid: myUid,
-          postId: reel.id,
-          collectionName: 'Reels',
-          createdAt: serverTimestamp(),
-        });
-        await updateDoc(doc(db, 'posts', reel.id), {
-          savesCount: increment(1),
-          updatedAt: serverTimestamp(),
-        });
+        const existingBm = await getDoc(bmRef);
+        if (!existingBm.exists()) {
+          await setDoc(bmRef, {
+            uid: myUid,
+            postId: reel.id,
+            collectionName: 'Reels',
+            createdAt: serverTimestamp(),
+          });
+          await updateDoc(doc(db, 'posts', reel.id), {
+            savesCount: increment(1),
+            updatedAt: serverTimestamp(),
+          });
+        }
         showToast('Reel saved.', 'success');
       }
     } catch (err) {

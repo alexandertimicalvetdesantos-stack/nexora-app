@@ -96,7 +96,7 @@ export function AiStatusPanel({
 }: AiStatusPanelProps) {
   const [testingTarget, setTestingTarget] = useState<string | null>(null);
   const [switchingProvider, setSwitchingProvider] = useState<string | null>(null);
-  const [notice, setNotice] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+  const [notice, setNotice] = useState<{ kind: 'ok' | 'warn' | 'err'; text: string } | null>(null);
 
   // Admin Knowledge Base state
   const [activeTab, setActiveTab] = useState<'providers' | 'kb'>('providers');
@@ -138,10 +138,12 @@ export function AiStatusPanel({
       const okCount = res.results.filter((r) => r.connected).length;
       const cfgCount = res.results.filter((r) => r.configured).length;
       setNotice({
-        kind: okCount > 0 ? 'ok' : 'err',
+        kind: okCount > 0 ? 'ok' : cfgCount === 0 ? 'warn' : 'err',
         text:
           target === 'all'
-            ? `Live test finished: ${okCount}/${cfgCount} configured provider(s) connected.`
+            ? cfgCount === 0
+              ? 'OpenAI ChatGPT key is not configured on the server yet.'
+              : `Live test finished: ${okCount}/${cfgCount} configured provider(s) connected.`
             : res.results[0]?.connected
               ? `${res.results[0].label} connected (${res.results[0].latencyMs ?? 0}ms, ${res.results[0].model}).`
               : `${res.results[0]?.label || target}: ${res.results[0]?.error || 'Unavailable'}`,
@@ -164,7 +166,7 @@ export function AiStatusPanel({
       const res = await switchPrimaryAiProvider(id);
       if (res.snapshot) onStatusUpdate(res.snapshot);
       setNotice({
-        kind: res.configured ? 'ok' : 'err',
+        kind: res.configured ? 'ok' : 'warn',
         text: res.configured
           ? `Active primary provider switched to ${id.toUpperCase()}.`
           : `Primary set to ${id.toUpperCase()}, but its server API key is not configured yet (requests will fall back).`,
@@ -295,7 +297,9 @@ export function AiStatusPanel({
             className={`mx-4 sm:mx-5 mt-3 px-3 py-2 rounded-xl text-xs font-medium border ${
               notice.kind === 'ok'
                 ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-200 border-emerald-200 dark:border-emerald-800'
-                : 'bg-red-50 dark:bg-red-950/40 text-red-800 dark:text-red-200 border-red-200 dark:border-red-800'
+                : notice.kind === 'warn'
+                  ? 'bg-amber-50/80 dark:bg-amber-950/30 text-amber-900 dark:text-amber-200 border-amber-200/80 dark:border-amber-800/60'
+                  : 'bg-red-50 dark:bg-red-950/40 text-red-800 dark:text-red-200 border-red-200 dark:border-red-800'
             }`}
           >
             {notice.text}
@@ -453,8 +457,17 @@ export function AiStatusPanel({
                     )}
 
                     {p.lastError && (
-                      <div className="text-[11px] text-red-700 dark:text-red-300 bg-red-50/70 dark:bg-red-950/30 px-2.5 py-1.5 rounded-lg break-words">
-                        <span className="font-semibold">{p.lastErrorCode || 'INFO'}:</span> {p.lastError}
+                      <div
+                        className={`text-[11px] px-2.5 py-1.5 rounded-lg break-words ${
+                          p.lastErrorCode === 'OPENAI_API_KEY_MISSING' || p.availabilityStatus === 'configuration_required'
+                            ? 'text-amber-900 dark:text-amber-200 bg-amber-50/80 dark:bg-amber-950/30 border border-amber-200/70 dark:border-amber-800/50'
+                            : 'text-red-700 dark:text-red-300 bg-red-50/70 dark:bg-red-950/30'
+                        }`}
+                      >
+                        <span className="font-semibold">
+                          {p.lastErrorCode === 'OPENAI_API_KEY_MISSING' ? 'Setup note' : p.lastErrorCode || 'INFO'}:
+                        </span>{' '}
+                        {p.lastError}
                       </div>
                     )}
                   </div>
