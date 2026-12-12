@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { memo, useEffect, useState } from 'react';
 import { BadgeCheck } from 'lucide-react';
 import { isSafeUrl, normalizeMediaUrl } from '../lib/firebase';
 import type { Profile } from '../types';
@@ -40,7 +40,7 @@ const FRAME_CLASS_MAP: Record<Exclude<NonNullable<Profile['profileFrame']>, 'non
   cosmos: 'p-[3px] frame-cosmos',
 };
 
-export function Avatar({
+export const Avatar = memo(function Avatar({
   src,
   name = 'N',
   size = 'md',
@@ -90,6 +90,8 @@ export function Avatar({
           <img
             src={validSrc}
             alt={name}
+            loading="lazy"
+            decoding="async"
             referrerPolicy="no-referrer"
             onError={() => setFailed(true)}
             className="w-full h-full object-cover"
@@ -111,7 +113,7 @@ export function Avatar({
       )}
     </div>
   );
-}
+});
 
 export function VerifiedBadge({ className = 'w-4 h-4' }: { className?: string }) {
   return <BadgeCheck className={`${className} text-purple-600 dark:text-purple-400 shrink-0 inline`} aria-label="Verified" />;

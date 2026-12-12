@@ -6,6 +6,7 @@ export type SecondaryView =
   | 'global_explore'
   | 'explore'
   | 'notifications'
+  | 'notification_settings'
   | 'chatgpt'
   | 'music'
   | 'communities'
@@ -15,6 +16,40 @@ export type SecondaryView =
   | 'settings'
   | 'admin'
   | 'view_profile';
+
+export type NotificationCategoryId =
+  | 'messages'
+  | 'voice_calls'
+  | 'video_calls'
+  | 'friend_requests'
+  | 'friend_accepted'
+  | 'comments'
+  | 'likes'
+  | 'mentions'
+  | 'story_replies'
+  | 'general';
+
+export type LockScreenPrivacyMode = 'full' | 'hide_content' | 'hidden';
+
+export interface NotificationCategorySetting {
+  enabled: boolean;
+  sound: string;
+  vibrate: boolean;
+  silent: boolean;
+}
+
+export interface SmartNotificationPrefs {
+  masterEnabled: boolean;
+  vibrationEnabled: boolean;
+  richPreviews: boolean;
+  lockScreenPrivacy: LockScreenPrivacyMode;
+  dndEnabled: boolean;
+  dndStartHour: number;
+  dndEndHour: number;
+  soundVolume: number;
+  quietMode: boolean;
+  categories: Record<NotificationCategoryId, NotificationCategorySetting>;
+}
 
 export type FriendshipStatus = 'NONE' | 'REQUEST_SENT' | 'REQUEST_RECEIVED' | 'FRIENDS' | 'BLOCKED';
 
@@ -39,6 +74,30 @@ export interface StoryHighlight {
   storyIds: string[];
   createdAtMs: number;
 }
+
+export type ProfileLayoutStyle = 'classic' | 'creator_showcase' | 'compact_minimal' | 'bento_portfolio';
+
+export type UserVaultKind =
+  | 'task'
+  | 'parallel_life'
+  | 'academy_lesson'
+  | 'dream'
+  | 'story_draft'
+  | 'story_settings'
+  | 'ai_chat'
+  | 'friendship_goal'
+  | 'planner'
+  | 'study_schedule'
+  | 'profile_prefs'
+  | 'security_device'
+  | 'two_factor'
+  | 'scheduled_post'
+  | 'scheduled_message'
+  | 'chat_folder'
+  | 'saved_collection'
+  | 'life_milestone'
+  | 'feed_prefs'
+  | 'account_backup';
 
 export interface Profile {
   uid: string;
@@ -69,6 +128,7 @@ export interface Profile {
   featuredPostIds?: string[];
   highlights?: StoryHighlight[];
   profileFrame?: 'none' | 'aurora' | 'solar' | 'prism' | 'cosmos';
+  layoutStyle?: ProfileLayoutStyle;
   profileTrack?: MusicTrack | null;
   isVerified: boolean;
   theme: 'purple' | 'orange' | 'pink' | 'slate' | 'aurora' | 'midnight';
@@ -93,9 +153,27 @@ export interface UserPrivate {
   messagePrivacy?: 'everyone' | 'friends';
   notificationSound?: boolean;
   notificationTone?: 'chime' | 'pulse' | 'soft' | 'arcade';
+  defaultChatTheme?: string;
+  defaultAccentColor?: string;
+  ringtoneVoice?: string;
+  ringtoneVideo?: string;
+  outgoingTone?: string;
+  callRingtoneEnabled?: boolean;
+  outgoingToneEnabled?: boolean;
+  soundVolume?: number;
+  customRingtoneUrl?: string;
+  pushVibration?: boolean;
+  pushShowPreviews?: boolean;
+  lockScreenPrivacy?: LockScreenPrivacyMode;
+  dndEnabled?: boolean;
+  dndStartHour?: number;
+  dndEndHour?: number;
+  notifCategoryPrefsJson?: string;
   hiddenPostIds?: string[];
   fcmTokens?: string[];
   webPushEnabled?: boolean;
+  twoFactorEnabled?: boolean;
+  lastBackupAtMs?: number;
   createdAt?: unknown;
   updatedAt?: unknown;
 }
@@ -250,6 +328,7 @@ export interface ConversationDoc {
   lastMessageText?: string;
   lastMessageSenderUid?: string;
   theme?: string;
+  accentColor?: string;
   wallpaper?: string;
   disappearingSeconds?: number;
   pinnedMessageId?: string;
@@ -257,20 +336,31 @@ export interface ConversationDoc {
   pinnedByUid?: string;
   mutedByUids?: string[];
   archivedByUids?: string[];
+  hiddenForUids?: string[];
   unreadByUid?: Record<string, number>;
   lastReadMsByUid?: Record<string, number>;
   createdAt?: unknown;
   updatedAt?: unknown;
 }
 
+export interface LocationPayload {
+  lat: number;
+  lng: number;
+  label?: string;
+  address?: string;
+  isLive?: boolean;
+  expiresAtMs?: number;
+}
+
 export interface MessageDoc {
   id: string;
   senderUid: string;
   text: string;
-  kind: 'text' | 'image' | 'video' | 'voice' | 'file' | 'post_share';
+  kind: 'text' | 'image' | 'video' | 'voice' | 'file' | 'post_share' | 'location';
   mediaUrl?: string;
   fileName?: string;
   durationSeconds?: number;
+  locationData?: LocationPayload;
   replyToId?: string;
   replyToText?: string;
   isForwarded?: boolean;
@@ -297,8 +387,14 @@ export interface CallLogDoc {
   calleeUid: string;
   participants: string[];
   mode: 'audio' | 'video';
-  status: 'ringing' | 'connected' | 'ended' | 'missed' | 'declined';
+  status: 'calling' | 'ringing' | 'connected' | 'ended' | 'missed' | 'declined' | 'rejected';
   durationSeconds: number;
+  ringingAtMs?: number;
+  expiresAtMs?: number;
+  answeredAtMs?: number;
+  endedAtMs?: number;
+  callerName?: string;
+  callerPhoto?: string;
   hiddenForUids?: string[];
   createdAt?: unknown;
   updatedAt?: unknown;
@@ -308,10 +404,15 @@ export interface NotificationDoc {
   id: string;
   recipientUid: string;
   actorUid: string;
+  actorName?: string;
+  actorPhoto?: string;
   kind: string;
+  category?: NotificationCategoryId;
   title: string;
   body?: string;
   targetId?: string;
+  dedupeKey?: string;
+  actionUrl?: string;
   isRead: boolean;
   createdAt?: unknown;
 }
@@ -359,11 +460,21 @@ export interface EventDoc {
   createdAt?: unknown;
 }
 
+export type ReportCategory =
+  | 'spam'
+  | 'harassment'
+  | 'hate_speech'
+  | 'violence'
+  | 'scam'
+  | 'misinformation'
+  | 'other';
+
 export interface ReportDoc {
   id: string;
   reporterUid: string;
   targetType: 'post' | 'user' | 'comment' | 'reel' | 'community';
   targetId: string;
+  category?: ReportCategory;
   reason: string;
   status: 'open' | 'resolved' | 'dismissed';
   createdAt?: unknown;

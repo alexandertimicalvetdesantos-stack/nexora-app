@@ -34,11 +34,14 @@ import { NexoraProvider, useNexora } from './context/NexoraContext';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { NexoraLogo } from './components/NexoraLogo';
 import { AuthSplash } from './components/AuthSplash';
+import { TwoFactorGate } from './components/TwoFactorGate';
 import { Avatar } from './components/Avatar';
 import { HomeFeedView } from './components/HomeFeedView';
 import { PWAInstallButton, OfflineIndicator } from './components/PWAInstallPrompt';
+import { RichNotificationBanner, type RichBannerItem } from './components/RichNotificationBanner';
 import { UNIVERSE_FEATURE_MAP } from './data/universeCatalog';
-import { formatAuthError, formatLastSeen } from './lib/firebase';
+import { directConversationId, formatAuthError, formatLastSeen } from './lib/firebase';
+import { buildNotificationActionUrl } from './lib/notifications';
 import type { MainTab, PostDoc, SecondaryView } from './types';
 
 import type { ExploreFilterTab } from './components/NexoraExploreView';
@@ -71,6 +74,9 @@ const EntertainmentView = lazy(() =>
   import('./components/SecondaryHubViews').then((m) => ({ default: m.EntertainmentView }))
 );
 const SettingsView = lazy(() => import('./components/SecondaryHubViews').then((m) => ({ default: m.SettingsView })));
+const NotificationSettingsView = lazy(() =>
+  import('./components/NotificationSettingsView').then((m) => ({ default: m.NotificationSettingsView }))
+);
 const AdminDashboardView = lazy(() =>
   import('./components/SecondaryHubViews').then((m) => ({ default: m.AdminDashboardView }))
 );
@@ -107,10 +113,20 @@ function NexoraShell() {
     authReady,
     isAdmin,
     myProfile,
+    myPrivate,
+    twoFactorConfig,
+    twoFactorVerifiedThisSession,
+    setTwoFactorVerifiedThisSession,
+    logout,
     profilesMap,
     friendRequests,
     unreadNotifications,
     unreadMessagesCount,
+    activeNotifBanner,
+    dismissNotifBanner,
+    markNotificationRead,
+    acceptFriendRequest,
+    rejectFriendRequest,
     onlineUids,
     lastSeenMap,
     getFriendUids,
@@ -209,6 +225,130 @@ function NexoraShell() {
     setSecondary(null);
   }, []);
 
+  const myUid = user?.uid || '';
+
+  const clearUniverseHash = useCallback(() => {
+    if (window.location.hash.startsWith('#/universe')) {
+      window.history.replaceState({}, '', `${window.location.pathname}${window.location.search}`);
+    }
+    setUniverseFeatureId(null);
+  }, []);
+
+  const handleStartChat = useCallback(
+    (targetUid: string) => {
+      if (!myUid) return;
+      const optimisticCid = directConversationId(myUid, targetUid);
+      clearUniverseHash();
+      setSecondary(null);
+      setViewingUid(null);
+      setDrawerOpen(false);
+      setActiveConvId(optimisticCid);
+      setMainTab('message');
+      openDirectConversation(targetUid)
+        .then((cid) => {
+          if (cid && cid !== optimisticCid) {
+            setActiveConvId(cid);
+          }
+        })
+        .catch((err) => {
+          setActiveConvId((prev) => (prev === optimisticCid ? null : prev));
+          showToast(err instanceof Error ? err.message : 'Unable to start conversation.', 'error');
+        });
+    },
+    [clearUniverseHash, myUid, openDirectConversation, showToast]
+  );
+
+  const navigateByActionUrl = useCallback(
+    (actionUrl: string) => {
+      try {
+        const parsed = new URL(actionUrl, window.location.origin);
+        const view = parsed.searchParams.get('view');
+        const convId = parsed.searchParams.get('convId');
+        const targetUid = parsed.searchParams.get('uid');
+        const groupId = parsed.searchParams.get('group');
+
+        clearUniverseHash();
+        setDrawerOpen(false);
+
+        if (groupId) {
+          setDeepLinkGroupId(groupId);
+          setSecondary('communities');
+          return;
+        }
+        if (view === 'message') {
+          if (convId) setActiveConvId(convId);
+          setSecondary(null);
+          setViewingUid(null);
+          setMainTab('message');
+          return;
+        }
+        if (view === 'profile' && targetUid) {
+          if (targetUid === myUid) {
+            setSecondary(null);
+            setViewingUid(null);
+            setMainTab('profile');
+          } else {
+            setViewingUid(targetUid);
+            setSecondary('view_profile');
+          }
+          return;
+        }
+        if (view === 'notification_settings') {
+          setSecondary('notification_settings');
+          return;
+        }
+        if (view === 'notifications') {
+          setSecondary('notifications');
+          return;
+        }
+        if (view === 'home') {
+          setSecondary(null);
+          setViewingUid(null);
+          setMainTab('home');
+        }
+      } catch {
+        setSecondary('notifications');
+      }
+    },
+    [clearUniverseHash, myUid]
+  );
+
+  useEffect(() => {
+    if (!authReady || !myUid) return;
+    if (window.location.search.includes('view=')) {
+      navigateByActionUrl(window.location.href);
+      const params = new URLSearchParams(window.location.search);
+      params.delete('view');
+      params.delete('convId');
+      params.delete('uid');
+      params.delete('postId');
+      params.delete('storyUid');
+      const qs = params.toString();
+      window.history.replaceState({}, '', `${window.location.pathname}${qs ? `?${qs}` : ''}${window.location.hash}`);
+    }
+
+    const onCustomNavigate = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ url?: string }>).detail;
+      if (detail?.url) navigateByActionUrl(detail.url);
+    };
+    const onSwMessage = (ev: MessageEvent) => {
+      if (ev.data?.type === 'NEXORA_NAVIGATE' && typeof ev.data.url === 'string') {
+        navigateByActionUrl(ev.data.url);
+      }
+    };
+
+    window.addEventListener('nexora:navigate', onCustomNavigate);
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.addEventListener('message', onSwMessage);
+    }
+    return () => {
+      window.removeEventListener('nexora:navigate', onCustomNavigate);
+      if ('serviceWorker' in navigator) {
+        navigator.serviceWorker.removeEventListener('message', onSwMessage);
+      }
+    };
+  }, [authReady, myUid, navigateByActionUrl]);
+
   if (!authReady) {
     return (
       <div className="min-h-screen flex flex-col items-center justify-center bg-white dark:bg-[#0B0D14] gap-4">
@@ -222,18 +362,22 @@ function NexoraShell() {
     return <AuthSplash />;
   }
 
-  const myUid = user.uid;
+  if (myPrivate?.twoFactorEnabled && twoFactorConfig?.enabled && !twoFactorVerifiedThisSession) {
+    return (
+      <TwoFactorGate
+        uid={user.uid}
+        email={user.email || undefined}
+        config={twoFactorConfig}
+        onVerified={() => setTwoFactorVerifiedThisSession(true)}
+        onLogout={logout}
+      />
+    );
+  }
+
   const pendingReqCount = friendRequests.filter((r) => r.toUid === myUid && r.status === 'pending').length;
   const myFriends = getFriendUids(myUid)
     .map((id) => profilesMap[id])
     .filter(Boolean);
-
-  const clearUniverseHash = () => {
-    if (window.location.hash.startsWith('#/universe')) {
-      window.history.replaceState({}, '', `${window.location.pathname}${window.location.search}`);
-    }
-    setUniverseFeatureId(null);
-  };
 
   const navigateMain = (tab: MainTab) => {
     clearUniverseHash();
@@ -278,12 +422,6 @@ function NexoraShell() {
       setSecondary('view_profile');
       setDrawerOpen(false);
     }
-  };
-
-  const handleStartChat = async (targetUid: string) => {
-    const cid = await openDirectConversation(targetUid);
-    setActiveConvId(cid);
-    navigateMain('message');
   };
 
   const handleOpenConversation = (cid: string) => {
@@ -629,7 +767,23 @@ function NexoraShell() {
                 onOpenMusic={() => navigateSecondary('music')}
               />
             ) : secondary === 'notifications' ? (
-              <NotificationsView onOpenProfile={handleOpenProfile} />
+              <NotificationsView
+                onOpenProfile={handleOpenProfile}
+                onOpenSettings={() => navigateSecondary('notification_settings')}
+                onOpenNotification={(n) => {
+                  const url =
+                    n.actionUrl ||
+                    buildNotificationActionUrl({
+                      kind: n.kind,
+                      targetId: n.targetId,
+                      actorUid: n.actorUid,
+                      category: n.category,
+                    });
+                  navigateByActionUrl(url);
+                }}
+              />
+            ) : secondary === 'notification_settings' ? (
+              <NotificationSettingsView onBack={() => setSecondary('notifications')} />
             ) : secondary === 'chatgpt' ? (
               <AskChatGptView />
             ) : secondary === 'music' ? (
@@ -660,7 +814,7 @@ function NexoraShell() {
                 onOpenChatGpt={() => navigateSecondary('chatgpt')}
               />
             ) : secondary === 'settings' ? (
-              <SettingsView />
+              <SettingsView onOpenNotificationSettings={() => navigateSecondary('notification_settings')} />
             ) : secondary === 'admin' ? (
               <AdminDashboardView />
             ) : secondary === 'view_profile' && viewingUid ? (
@@ -771,7 +925,7 @@ function NexoraShell() {
                   <ArrowUpRight className="w-3.5 h-3.5 opacity-80 group-hover:translate-x-0.5 group-hover:-translate-y-0.5 transition-transform" />
                 </div>
                 <p className="text-xs text-white/90 leading-relaxed">
-                  Live planetary tools — Weather, Google Maps, 3D Earth, World Clock, AQI, Sun, News &amp; Earth Alerts.
+                  Live planetary tools — Weather, 3D Earth, World Clock, AQI, Sun, News &amp; Earth Alerts.
                 </p>
               </button>
 
@@ -981,6 +1135,29 @@ function NexoraShell() {
       <Suspense fallback={null}>
         <CallOverlay />
       </Suspense>
+
+      {/* Rich Foreground Alert Banner */}
+      <RichNotificationBanner
+        banner={activeNotifBanner}
+        onDismiss={dismissNotifBanner}
+        onMarkRead={markNotificationRead}
+        onAcceptFriend={acceptFriendRequest}
+        onDeclineFriend={rejectFriendRequest}
+        onOpen={(banner: RichBannerItem) => {
+          const url =
+            banner.actionUrl ||
+            buildNotificationActionUrl({
+              kind: banner.kind,
+              targetId: banner.targetId,
+              actorUid: banner.actorUid,
+              category: banner.category,
+            });
+          navigateByActionUrl(url);
+          if (banner.notificationId) {
+            void markNotificationRead(banner.notificationId);
+          }
+        }}
+      />
 
       {/* Toast Notification */}
       {toast && (

@@ -61,10 +61,22 @@ import {
 } from 'firebase/firestore';
 import { db, formatAuthError, formatFirestoreError, formatRelativeTime, handleFirestoreError, isSafeUrl, OperationType } from '../lib/firebase';
 import { callNexoraChatGpt, fetchServerHealth, uploadMediaFiles } from '../lib/api';
-import { playNexoraSound, type NexoraSoundTone } from '../lib/soundEffects';
+import {
+  MESSAGE_TONE_OPTIONS,
+  OUTGOING_TONE_OPTIONS,
+  previewCallSound,
+  stopCallAudio,
+  VIDEO_RINGTONE_OPTIONS,
+  VOICE_RINGTONE_OPTIONS,
+  type NexoraSoundTone,
+} from '../lib/soundEffects';
+import { ACCENT_COLOR_LIST, CHAT_THEME_LIST } from '../lib/chatThemes';
+import { getCategoryMeta, mapKindToCategory } from '../lib/notifications';
 import { useNexora } from '../context/NexoraContext';
 import { Avatar, VerifiedBadge } from './Avatar';
 import { PostCard } from './PostCard';
+import { CreatorAnalyticsPanel } from './CreatorAnalyticsPanel';
+import { SecurityPrivacyCenter } from './SecurityPrivacyCenter';
 import { CreatorStudio40Suite } from './universe/CreatorStudio40';
 import {
   AiAccessibilityHelperCard,
@@ -78,6 +90,7 @@ import {
   type CommunityJoinRequestDoc,
   type CommunityMemberDoc,
   type EventDoc,
+  type NotificationDoc,
   type PostDoc,
   type ReportDoc,
 } from '../types';
@@ -283,16 +296,62 @@ export function ExploreView({
 }
 
 /* ===================== NOTIFICATIONS ===================== */
-export function NotificationsView({ onOpenProfile }: { onOpenProfile: (uid: string) => void }) {
-  const { notifications, profilesMap, showToast } = useNexora();
+export function NotificationsView({
+  onOpenProfile,
+  onOpenSettings,
+  onOpenNotification,
+}: {
+  onOpenProfile: (uid: string) => void;
+  onOpenSettings?: () => void;
+  onOpenNotification?: (n: NotificationDoc) => void;
+}) {
+  const {
+    notifications,
+    profilesMap,
+    acceptFriendRequest,
+    rejectFriendRequest,
+    friendRequests,
+    markNotificationRead,
+    showToast,
+  } = useNexora();
   const [aiSummary, setAiSummary] = useState('');
   const [summarizing, setSummarizing] = useState(false);
+  const [filterTab, setFilterTab] = useState<'all' | 'unread' | 'friends' | 'social' | 'calls'>('all');
+  const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
+  const [busyActorUid, setBusyActorUid] = useState<string | null>(null);
+
+  const pendingSenderSet = new Set(
+    friendRequests.filter((r) => r.status === 'pending').map((r) => r.fromUid)
+  );
 
   const markAllRead = async () => {
-    for (const n of notifications.filter((x) => !x.isRead)) {
-      updateDoc(doc(db, 'notifications', n.id), { isRead: true }).catch(() => {});
+    const unread = notifications.filter((x) => !x.isRead);
+    if (unread.length === 0) return;
+    try {
+      for (let i = 0; i < unread.length; i += 400) {
+        const batch = writeBatch(db);
+        for (const n of unread.slice(i, i + 400)) {
+          batch.update(doc(db, 'notifications', n.id), { isRead: true });
+        }
+        await batch.commit();
+      }
+      showToast(`Marked ${unread.length} notifications as read.`, 'success');
+    } catch {
+      for (const n of unread) {
+        updateDoc(doc(db, 'notifications', n.id), { isRead: true }).catch(() => {});
+      }
     }
   };
+
+  const filteredNotifications = notifications.filter((n) => {
+    if (filterTab === 'unread') return !n.isRead;
+    const cat = mapKindToCategory(n.kind, n.category);
+    if (filterTab === 'friends') return cat === 'friend_requests' || cat === 'friend_accepted';
+    if (filterTab === 'social')
+      return cat === 'comments' || cat === 'likes' || cat === 'mentions' || cat === 'story_replies';
+    if (filterTab === 'calls') return cat === 'voice_calls' || cat === 'video_calls' || cat === 'messages';
+    return true;
+  });
 
   const handleSummarize = async () => {
     if (notifications.length === 0 || summarizing) return;
@@ -319,9 +378,18 @@ export function NotificationsView({ onOpenProfile }: { onOpenProfile: (uid: stri
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
           <h1 className="font-display font-bold text-2xl">Notifications</h1>
-          <p className="text-xs text-zinc-500">Friend requests, likes, comments, reposts & replies</p>
+          <p className="text-xs text-zinc-500">Friend requests, calls, messages, likes, comments &amp; replies</p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
+          {onOpenSettings && (
+            <button
+              type="button"
+              onClick={onOpenSettings}
+              className="px-3 py-1.5 rounded-xl border border-zinc-200 dark:border-zinc-700 text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+            >
+              <SettingsIcon className="w-3.5 h-3.5 text-purple-600" /> Notification Settings
+            </button>
+          )}
           {notifications.length > 0 && (
             <button
               type="button"
@@ -335,6 +403,7 @@ export function NotificationsView({ onOpenProfile }: { onOpenProfile: (uid: stri
           )}
           {notifications.some((n) => !n.isRead) && (
             <button
+              type="button"
               onClick={markAllRead}
               className="px-3 py-1.5 rounded-xl bg-zinc-100 dark:bg-zinc-800 text-xs font-semibold inline-flex items-center gap-1.5"
             >
@@ -342,6 +411,32 @@ export function NotificationsView({ onOpenProfile }: { onOpenProfile: (uid: stri
             </button>
           )}
         </div>
+      </div>
+
+      {/* Category Filter Bar */}
+      <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
+        {(
+          [
+            { id: 'all', label: `All (${notifications.length})` },
+            { id: 'unread', label: `Unread (${notifications.filter((n) => !n.isRead).length})` },
+            { id: 'friends', label: 'Friends' },
+            { id: 'social', label: 'Social' },
+            { id: 'calls', label: 'Messages & Calls' },
+          ] as const
+        ).map((tab) => (
+          <button
+            key={tab.id}
+            type="button"
+            onClick={() => setFilterTab(tab.id)}
+            className={`px-3 py-1.5 rounded-xl text-xs font-semibold shrink-0 transition-colors ${
+              filterTab === tab.id
+                ? 'nexora-gradient text-white'
+                : 'bg-white dark:bg-[#131622] border border-zinc-200 dark:border-zinc-800 text-zinc-600 dark:text-zinc-300'
+            }`}
+          >
+            {tab.label}
+          </button>
+        ))}
       </div>
 
       {aiSummary && (
@@ -358,33 +453,117 @@ export function NotificationsView({ onOpenProfile }: { onOpenProfile: (uid: stri
         </div>
       )}
 
-      {notifications.length === 0 ? (
+      {filteredNotifications.length === 0 ? (
         <div className="rounded-3xl bg-zinc-50 dark:bg-[#131622] border border-zinc-200 dark:border-zinc-800 py-16 text-center px-6">
           <Bell className="w-9 h-9 mx-auto text-zinc-400 mb-2" />
-          <p className="font-display font-bold text-base">You&apos;re all caught up</p>
+          <p className="font-display font-bold text-base">
+            {filterTab === 'unread' ? 'No unread notifications' : "You're all caught up"}
+          </p>
           <p className="text-xs text-zinc-500 mt-1">Real activity notifications will appear here automatically.</p>
         </div>
       ) : (
         <div className="rounded-3xl bg-white dark:bg-[#131622] border border-zinc-200 dark:border-zinc-800 divide-y divide-zinc-100 dark:divide-zinc-800 overflow-hidden">
-          {notifications.map((n) => {
+          {filteredNotifications.map((n) => {
             const actor = profilesMap[n.actorUid];
+            const actorName = actor?.displayName || n.actorName || 'NEXORA Member';
+            const actorPhoto = actor?.photoURL || n.actorPhoto;
+            const cat = mapKindToCategory(n.kind, n.category);
+            const meta = getCategoryMeta(cat);
+            const isExpanded = Boolean(expandedIds[n.id]);
+            const canRespondFriend = cat === 'friend_requests' && pendingSenderSet.has(n.actorUid);
+
             return (
               <div
                 key={n.id}
                 onClick={() => {
-                  if (!n.isRead) updateDoc(doc(db, 'notifications', n.id), { isRead: true }).catch(() => {});
-                  if (n.actorUid) onOpenProfile(n.actorUid);
+                  if (!n.isRead) void markNotificationRead(n.id);
+                  if (onOpenNotification) onOpenNotification(n);
+                  else if (n.actorUid) onOpenProfile(n.actorUid);
                 }}
-                className={`p-4 flex items-start gap-3 cursor-pointer transition-colors ${
+                className={`p-4 flex items-start gap-3.5 cursor-pointer transition-colors ${
                   n.isRead ? 'hover:bg-zinc-50 dark:hover:bg-zinc-900/50' : 'bg-purple-600/5 dark:bg-purple-500/10'
                 }`}
               >
-                <Avatar src={actor?.photoURL} name={actor?.displayName} size="sm" />
+                <Avatar src={actorPhoto} name={actorName} size="md" />
                 <div className="flex-1 min-w-0">
-                  <p className="text-sm font-medium text-zinc-900 dark:text-white">{n.title}</p>
-                  {n.body && <p className="text-xs text-zinc-500 mt-0.5 truncate">{n.body}</p>}
-                  <p className="text-[11px] text-zinc-400 mt-1">{formatRelativeTime(n.createdAt)}</p>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[10px] font-bold uppercase tracking-wider text-purple-600 dark:text-purple-400">
+                      {meta.label}
+                    </span>
+                    <span className="text-[11px] text-zinc-400 shrink-0">{formatRelativeTime(n.createdAt)}</span>
+                  </div>
+                  <p className="text-sm font-semibold text-zinc-900 dark:text-white mt-0.5 leading-snug">{n.title}</p>
+                  {n.body && (
+                    <p className={`text-xs text-zinc-600 dark:text-zinc-300 mt-1 leading-relaxed break-words ${isExpanded ? '' : 'line-clamp-2'}`}>
+                      {n.body}
+                    </p>
+                  )}
+                  <div className="flex flex-wrap items-center gap-2 mt-2">
+                    {canRespondFriend && (
+                      <>
+                        <button
+                          type="button"
+                          disabled={busyActorUid === n.actorUid}
+                          onClick={async (e) => {
+                            e.stopPropagation();
+                            setBusyActorUid(n.actorUid);
+                            try {
+                              await acceptFriendRequest(n.actorUid);
+                              await markNotificationRead(n.id);
+                            } finally {
+                              setBusyActorUid(null);
+                            }
+                          }}
+                          className="px-3 py-1 rounded-xl nexora-gradient text-white text-xs font-semibold inline-flex items-center gap-1 disabled:opacity-60"
+                        >
+                          <Check className="w-3 h-3" /> Accept
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busyActorUid === n.actorUid}
+                          onClick={async (e) => {
+                            e.stopPropagation();
+                            setBusyActorUid(n.actorUid);
+                            try {
+                              await rejectFriendRequest(n.actorUid);
+                              await markNotificationRead(n.id);
+                            } finally {
+                              setBusyActorUid(null);
+                            }
+                          }}
+                          className="px-3 py-1 rounded-xl bg-zinc-100 dark:bg-zinc-800 text-xs font-semibold"
+                        >
+                          Decline
+                        </button>
+                      </>
+                    )}
+                    {!n.isRead && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void markNotificationRead(n.id);
+                        }}
+                        className="text-[11px] font-semibold text-purple-600 dark:text-purple-400 hover:underline"
+                      >
+                        Mark read
+                      </button>
+                    )}
+                    {n.body && n.body.length > 90 && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setExpandedIds((prev) => ({ ...prev, [n.id]: !prev[n.id] }));
+                        }}
+                        className="text-[11px] font-semibold text-zinc-500 hover:underline"
+                      >
+                        {isExpanded ? 'Show less' : 'Show full message'}
+                      </button>
+                    )}
+                  </div>
                 </div>
+                {!n.isRead && <span className="w-2.5 h-2.5 rounded-full bg-purple-600 shrink-0 mt-1.5" />}
               </div>
             );
           })}
@@ -467,6 +646,8 @@ export function CommunitiesView({
     return unsub;
   }, [myUid]);
 
+  const communityIdsKey = communities.map((c) => `${c.id}:${c.creatorUid}`).join(',');
+
   // Resolve current user's membership across listed groups
   useEffect(() => {
     if (!myUid || communities.length === 0) return;
@@ -496,7 +677,8 @@ export function CommunitiesView({
     return () => {
       cancelled = true;
     };
-  }, [communities, myUid]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [communityIdsKey, myUid]);
 
   const selectedGroup = communities.find((c) => c.id === selectedGroupId) || null;
   const myMemberDoc = members.find((m) => m.uid === myUid) || null;
@@ -1751,50 +1933,15 @@ export function EventsView() {
   );
 }
 
-/* ===================== CREATOR STUDIO (Real Analytics, Zero Followers) ===================== */
+/* ===================== CREATOR STUDIO (Real Analytics & Creator Dashboard) ===================== */
 export function CreatorStudioView() {
-  const { user, getFriendUids } = useNexora();
-  const myUid = user?.uid || '';
-  const [myPosts, setMyPosts] = useState<PostDoc[]>([]);
   const [studioTab, setStudioTab] = useState<'analytics' | 'poster_thumb' | 'fonts' | 'collabs' | 'contests'>('analytics');
-
-  useEffect(() => {
-    if (!myUid) return;
-    const unsub = onSnapshot(
-      query(collection(db, 'posts'), where('authorUid', '==', myUid), limit(150)),
-      (snap) => {
-        setMyPosts(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<PostDoc, 'id'>) })));
-      },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'posts')
-    );
-    return unsub;
-  }, [myUid]);
-
-  const published = myPosts.filter((p) => !p.isDraft);
-  const drafts = myPosts.filter((p) => p.isDraft);
-  const reels = published.filter((p) => p.kind === 'reel');
-  const totalLikes = published.reduce((acc, p) => acc + (p.likesCount || 0), 0);
-  const totalComments = published.reduce((acc, p) => acc + (p.commentsCount || 0), 0);
-  const totalReposts = published.reduce((acc, p) => acc + (p.repostsCount || 0), 0);
-  const totalSaves = published.reduce((acc, p) => acc + (p.savesCount || 0), 0);
-  const friendsCount = getFriendUids(myUid).length;
-
-  const stats = [
-    { label: 'Friends', value: friendsCount },
-    { label: 'Published Posts', value: published.length - reels.length },
-    { label: 'Reels', value: reels.length },
-    { label: 'Drafts', value: drafts.length },
-    { label: 'Total Likes', value: totalLikes },
-    { label: 'Total Comments', value: totalComments },
-    { label: 'Total Reposts', value: totalReposts },
-    { label: 'Total Saves', value: totalSaves },
-  ];
 
   return (
     <div className="max-w-5xl mx-auto w-full space-y-6">
       <div>
-        <h1 className="font-display font-bold text-2xl">Creator Studio 4.0</h1>
-        <p className="text-xs text-zinc-500">Live analytics, AI Poster &amp; Thumbnail Studio, Custom Fonts, Collabs &amp; Contests</p>
+        <h1 className="font-display font-bold text-2xl">Professional Creator Dashboard</h1>
+        <p className="text-xs text-zinc-500">Live analytics, engagement trends, AI Poster &amp; Thumbnail Studio, Custom Fonts, Collabs &amp; Contests</p>
       </div>
 
       <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-1">
@@ -1823,54 +1970,7 @@ export function CreatorStudioView() {
       </div>
 
       {studioTab === 'analytics' ? (
-        <>
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3.5">
-            {stats.map((s) => (
-              <div key={s.label} className="rounded-2xl bg-white dark:bg-[#131622] border border-zinc-200 dark:border-zinc-800 p-4">
-                <p className="text-xs text-zinc-500">{s.label}</p>
-                <p className="font-display font-extrabold text-2xl mt-1 font-mono tabular-nums text-zinc-950 dark:text-white">
-                  {s.value}
-                </p>
-              </div>
-            ))}
-          </div>
-
-          <div className="rounded-3xl bg-white dark:bg-[#131622] border border-zinc-200 dark:border-zinc-800 p-5">
-            <h2 className="text-sm font-semibold mb-3 flex items-center gap-2">
-              <BarChart3 className="w-4 h-4 text-purple-600" /> Content Performance
-            </h2>
-            {published.length === 0 ? (
-              <p className="text-xs text-zinc-500 py-8 text-center">
-                Publish your first post or reel to track real engagement metrics here.
-              </p>
-            ) : (
-              <div className="overflow-x-auto">
-                <table className="w-full text-left text-xs">
-                  <thead className="text-zinc-500 border-b border-zinc-200 dark:border-zinc-800">
-                    <tr>
-                      <th className="py-2 pr-3 font-medium">Type</th>
-                      <th className="py-2 pr-3 font-medium">Caption</th>
-                      <th className="py-2 px-2 font-medium text-right">Likes</th>
-                      <th className="py-2 px-2 font-medium text-right">Comments</th>
-                      <th className="py-2 px-2 font-medium text-right">Saves</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-zinc-100 dark:divide-zinc-800">
-                    {published.map((p) => (
-                      <tr key={p.id}>
-                        <td className="py-2.5 pr-3 capitalize text-zinc-500">{p.kind}</td>
-                        <td className="py-2.5 pr-3 max-w-xs truncate font-medium">{p.caption || '(Media only)'}</td>
-                        <td className="py-2.5 px-2 text-right font-mono tabular-nums">{p.likesCount}</td>
-                        <td className="py-2.5 px-2 text-right font-mono tabular-nums">{p.commentsCount}</td>
-                        <td className="py-2.5 px-2 text-right font-mono tabular-nums">{p.savesCount}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </div>
-        </>
+        <CreatorAnalyticsPanel />
       ) : (
         <CreatorStudio40Suite key={studioTab} initialTab={studioTab} />
       )}
@@ -2023,7 +2123,7 @@ export function EntertainmentView({
 }
 
 /* ===================== SETTINGS & DIGITAL WELLBEING ===================== */
-export function SettingsView() {
+export function SettingsView({ onOpenNotificationSettings }: { onOpenNotificationSettings?: () => void }) {
   const {
     user,
     myProfile,
@@ -2033,7 +2133,7 @@ export function SettingsView() {
     unblockUser,
     darkMode,
     toggleDarkMode,
-    sessionSeconds,
+    sessionStartMs,
     emailVerified,
     resendVerificationEmail,
     refreshAuthUser,
@@ -2044,6 +2144,16 @@ export function SettingsView() {
     logout,
     showToast,
   } = useNexora();
+
+  const [sessionSeconds, setSessionSeconds] = useState(() =>
+    Math.max(0, Math.floor((Date.now() - sessionStartMs) / 1000))
+  );
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      setSessionSeconds(Math.max(0, Math.floor((Date.now() - sessionStartMs) / 1000)));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [sessionStartMs]);
 
   const myUid = user?.uid || '';
   const providers = (user?.providerData || []).map((p) => p.providerId);
@@ -2203,9 +2313,12 @@ export function SettingsView() {
   return (
     <div className="max-w-2xl mx-auto w-full space-y-5">
       <div>
-        <h1 className="font-display font-bold text-2xl">Settings & Wellbeing</h1>
-        <p className="text-xs text-zinc-500">Account, privacy, accessibility, appearance & digital wellbeing</p>
+        <h1 className="font-display font-bold text-2xl">Settings &amp; Security Center</h1>
+        <p className="text-xs text-zinc-500">Security, 2FA, devices, backups, privacy, accessibility &amp; digital wellbeing</p>
       </div>
+
+      {/* Advanced Security & Privacy Center (#1, #2, #3, #18 My Reports, #19 Backup & Recovery) */}
+      <SecurityPrivacyCenter />
 
       {/* Appearance */}
       <div className="rounded-2xl bg-white dark:bg-[#131622] border border-zinc-200 dark:border-zinc-800 p-5 space-y-4">
@@ -2382,58 +2495,307 @@ export function SettingsView() {
 
         <label className="flex items-center justify-between cursor-pointer gap-4">
           <div>
-            <p className="text-sm font-medium">Quiet Mode</p>
-            <p className="text-xs text-zinc-500">Silence non-urgent notification sounds</p>
+            <p className="text-sm font-medium">Quiet / Silent Mode</p>
+            <p className="text-xs text-zinc-500">Silence all incoming ringtones and notification sounds</p>
           </div>
           <input
             type="checkbox"
             checked={Boolean(myPrivate?.quietMode)}
-            onChange={(e) => updateSetting({ quietMode: e.target.checked })}
+            onChange={(e) => {
+              if (e.target.checked) stopCallAudio();
+              updateSetting({ quietMode: e.target.checked });
+            }}
             className="w-4 h-4 accent-purple-600 shrink-0"
           />
         </label>
 
-        <label className="flex items-center justify-between cursor-pointer gap-4">
-          <div>
-            <p className="text-sm font-medium">Notification Sound</p>
-            <p className="text-xs text-zinc-500">Play subtle audio cues for incoming messages and notifications</p>
+        {/* Master Sound & Calling Ringtones */}
+        <div className="pt-3 border-t border-zinc-100 dark:border-zinc-800 space-y-3.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <p className="text-sm font-semibold">Calling, Ringtones &amp; Message Sounds</p>
+              <p className="text-xs text-zinc-500">Customize voice/video ringtones, outgoing call tones &amp; volume</p>
+            </div>
+            <div className="flex items-center gap-2">
+              {onOpenNotificationSettings && (
+                <button
+                  type="button"
+                  onClick={onOpenNotificationSettings}
+                  className="px-3 py-1.5 rounded-xl nexora-gradient text-white text-xs font-semibold inline-flex items-center gap-1.5"
+                >
+                  <Bell className="w-3.5 h-3.5" /> Smart 10-Category Alerts
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => stopCallAudio()}
+                className="px-2.5 py-1 rounded-lg border border-zinc-200 dark:border-zinc-700 text-[11px] font-semibold hover:bg-zinc-100 dark:hover:bg-zinc-800"
+              >
+                Stop Audio
+              </button>
+            </div>
           </div>
-          <input
-            type="checkbox"
-            checked={myPrivate?.notificationSound !== false}
-            onChange={(e) => updateSetting({ notificationSound: e.target.checked })}
-            className="w-4 h-4 accent-purple-600 shrink-0"
-          />
-        </label>
 
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <p className="text-sm font-medium">Custom Notification Tone</p>
-            <p className="text-xs text-zinc-500">Choose your preferred Web Audio chime</p>
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between text-xs">
+              <span className="font-medium">Sound &amp; Ringtone Volume</span>
+              <span className="font-mono font-semibold tabular-nums">
+                {Math.round((typeof myPrivate?.soundVolume === 'number' ? myPrivate.soundVolume : 0.85) * 100)}%
+              </span>
+            </div>
+            <input
+              type="range"
+              min={0}
+              max={100}
+              value={Math.round((typeof myPrivate?.soundVolume === 'number' ? myPrivate.soundVolume : 0.85) * 100)}
+              onChange={(e) => updateSetting({ soundVolume: Number(e.target.value) / 100 })}
+              className="w-full accent-purple-600"
+              aria-label="Sound volume"
+            />
           </div>
-          <div className="flex items-center gap-2">
-            <select
-              value={myPrivate?.notificationTone || 'chime'}
-              onChange={(e) => {
-                const t = e.target.value as NexoraSoundTone;
-                updateSetting({ notificationTone: t });
-                playNexoraSound(t);
-              }}
-              className="px-3 py-1.5 rounded-xl bg-zinc-100 dark:bg-zinc-900 text-xs font-semibold capitalize"
-              aria-label="Notification tone"
-            >
-              <option value="chime">Chime</option>
-              <option value="pulse">Pulse</option>
-              <option value="soft">Soft</option>
-              <option value="arcade">Arcade</option>
-            </select>
-            <button
-              type="button"
-              onClick={() => playNexoraSound(myPrivate?.notificationTone || 'chime')}
-              className="px-3 py-1.5 rounded-xl border border-zinc-200 dark:border-zinc-700 text-xs font-semibold inline-flex items-center gap-1"
-            >
-              <Volume2 className="w-3.5 h-3.5" /> Test
-            </button>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <label className="flex items-center justify-between p-2.5 rounded-xl bg-zinc-50 dark:bg-zinc-900/70 cursor-pointer gap-2">
+              <span className="text-xs font-medium">Incoming Call Ringtone</span>
+              <input
+                type="checkbox"
+                checked={myPrivate?.callRingtoneEnabled !== false}
+                onChange={(e) => updateSetting({ callRingtoneEnabled: e.target.checked })}
+                className="w-4 h-4 accent-purple-600 shrink-0"
+              />
+            </label>
+            <label className="flex items-center justify-between p-2.5 rounded-xl bg-zinc-50 dark:bg-zinc-900/70 cursor-pointer gap-2">
+              <span className="text-xs font-medium">Outgoing Calling Tone</span>
+              <input
+                type="checkbox"
+                checked={myPrivate?.outgoingToneEnabled !== false}
+                onChange={(e) => updateSetting({ outgoingToneEnabled: e.target.checked })}
+                className="w-4 h-4 accent-purple-600 shrink-0"
+              />
+            </label>
+          </div>
+
+          {/* Incoming Voice Call Ringtone */}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <p className="text-xs font-semibold">Incoming Voice Ringtone</p>
+              <p className="text-[11px] text-zinc-500">Plays during incoming audio calls</p>
+            </div>
+            <div className="flex items-center gap-2">
+              <select
+                value={myPrivate?.ringtoneVoice || 'aurora'}
+                onChange={(e) => {
+                  const v = e.target.value;
+                  updateSetting({ ringtoneVoice: v });
+                  previewCallSound('voice', v, myPrivate?.soundVolume ?? 0.85, myPrivate?.customRingtoneUrl);
+                }}
+                className="px-3 py-1.5 rounded-xl bg-zinc-100 dark:bg-zinc-900 text-xs font-semibold"
+                aria-label="Voice call ringtone"
+              >
+                {VOICE_RINGTONE_OPTIONS.map((opt) => (
+                  <option key={opt.id} value={opt.id}>{opt.label}</option>
+                ))}
+              </select>
+              <button
+                type="button"
+                onClick={() =>
+                  previewCallSound(
+                    'voice',
+                    myPrivate?.ringtoneVoice || 'aurora',
+                    myPrivate?.soundVolume ?? 0.85,
+                    myPrivate?.customRingtoneUrl
+                  )
+                }
+                className="px-2.5 py-1.5 rounded-xl border border-zinc-200 dark:border-zinc-700 text-xs font-semibold inline-flex items-center gap-1"
+              >
+                <Volume2 className="w-3.5 h-3.5" /> Test
+              </button>
+            </div>
+          </div>
+
+          {/* Incoming Video Call Ringtone */}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <p className="text-xs font-semibold">Incoming Video Ringtone</p>
+              <p className="text-[11px] text-zinc-500">Distinct melody for incoming video calls</p>
+            </div>
+            <div className="flex items-center gap-2">
+              <select
+                value={myPrivate?.ringtoneVideo || 'cinema'}
+                onChange={(e) => {
+                  const v = e.target.value;
+                  updateSetting({ ringtoneVideo: v });
+                  previewCallSound('video', v, myPrivate?.soundVolume ?? 0.85, myPrivate?.customRingtoneUrl);
+                }}
+                className="px-3 py-1.5 rounded-xl bg-zinc-100 dark:bg-zinc-900 text-xs font-semibold"
+                aria-label="Video call ringtone"
+              >
+                {VIDEO_RINGTONE_OPTIONS.map((opt) => (
+                  <option key={opt.id} value={opt.id}>{opt.label}</option>
+                ))}
+              </select>
+              <button
+                type="button"
+                onClick={() =>
+                  previewCallSound(
+                    'video',
+                    myPrivate?.ringtoneVideo || 'cinema',
+                    myPrivate?.soundVolume ?? 0.85,
+                    myPrivate?.customRingtoneUrl
+                  )
+                }
+                className="px-2.5 py-1.5 rounded-xl border border-zinc-200 dark:border-zinc-700 text-xs font-semibold inline-flex items-center gap-1"
+              >
+                <Volume2 className="w-3.5 h-3.5" /> Test
+              </button>
+            </div>
+          </div>
+
+          {/* Outgoing Ringback Tone */}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <p className="text-xs font-semibold">Outgoing Calling / Ringback Tone</p>
+              <p className="text-[11px] text-zinc-500">Plays while waiting for peer to pick up</p>
+            </div>
+            <div className="flex items-center gap-2">
+              <select
+                value={myPrivate?.outgoingTone || 'us_ringback'}
+                onChange={(e) => {
+                  const v = e.target.value;
+                  updateSetting({ outgoingTone: v });
+                  previewCallSound('outgoing', v, myPrivate?.soundVolume ?? 0.75);
+                }}
+                className="px-3 py-1.5 rounded-xl bg-zinc-100 dark:bg-zinc-900 text-xs font-semibold"
+                aria-label="Outgoing calling tone"
+              >
+                {OUTGOING_TONE_OPTIONS.map((opt) => (
+                  <option key={opt.id} value={opt.id}>{opt.label}</option>
+                ))}
+              </select>
+              <button
+                type="button"
+                onClick={() =>
+                  previewCallSound('outgoing', myPrivate?.outgoingTone || 'us_ringback', myPrivate?.soundVolume ?? 0.75)
+                }
+                className="px-2.5 py-1.5 rounded-xl border border-zinc-200 dark:border-zinc-700 text-xs font-semibold inline-flex items-center gap-1"
+              >
+                <Volume2 className="w-3.5 h-3.5" /> Test
+              </button>
+            </div>
+          </div>
+
+          {/* Custom Audio File Ringtone Upload */}
+          <div className="p-3 rounded-xl bg-zinc-50 dark:bg-zinc-900/70 border border-zinc-200/70 dark:border-zinc-800 flex flex-wrap items-center justify-between gap-2">
+            <div className="min-w-0">
+              <p className="text-xs font-semibold">Custom Uploaded Ringtone</p>
+              <p className="text-[11px] text-zinc-500 truncate">
+                {myPrivate?.customRingtoneUrl ? 'Custom audio file configured' : 'Optional MP3/WAV/M4A file for custom calls'}
+              </p>
+            </div>
+            <div className="flex items-center gap-2">
+              <label className="px-3 py-1.5 rounded-xl bg-purple-600 text-white text-xs font-semibold cursor-pointer hover:bg-purple-700">
+                Upload Audio
+                <input
+                  type="file"
+                  accept="audio/*"
+                  className="hidden"
+                  onChange={async (e) => {
+                    const f = e.target.files?.[0];
+                    e.target.value = '';
+                    if (!f) return;
+                    try {
+                      const uploaded = await uploadMediaFiles([f]);
+                      if (uploaded[0]?.url) {
+                        await updateSetting({ customRingtoneUrl: uploaded[0].url, ringtoneVoice: 'custom' });
+                        showToast('Custom ringtone uploaded and selected.', 'success');
+                      }
+                    } catch (err) {
+                      showToast(err instanceof Error ? err.message : 'Failed to upload audio.', 'error');
+                    }
+                  }}
+                />
+              </label>
+              {myPrivate?.customRingtoneUrl && (
+                <button
+                  type="button"
+                  onClick={() => updateSetting({ customRingtoneUrl: '', ringtoneVoice: 'aurora' })}
+                  className="px-2.5 py-1.5 rounded-xl border border-zinc-300 dark:border-zinc-700 text-xs font-semibold text-red-600"
+                >
+                  Clear
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Message Notification Sound & Tone */}
+          <label className="flex items-center justify-between cursor-pointer gap-4 pt-1">
+            <div>
+              <p className="text-xs font-semibold">Message &amp; Activity Notification Sound</p>
+              <p className="text-[11px] text-zinc-500">Play subtle audio cues for incoming messages</p>
+            </div>
+            <input
+              type="checkbox"
+              checked={myPrivate?.notificationSound !== false}
+              onChange={(e) => updateSetting({ notificationSound: e.target.checked })}
+              className="w-4 h-4 accent-purple-600 shrink-0"
+            />
+          </label>
+
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-xs font-medium text-zinc-600 dark:text-zinc-400">Message Tone</span>
+            <div className="flex items-center gap-2">
+              <select
+                value={myPrivate?.notificationTone || 'chime'}
+                onChange={(e) => {
+                  const t = e.target.value as NexoraSoundTone;
+                  updateSetting({ notificationTone: t });
+                  previewCallSound('message', t, myPrivate?.soundVolume ?? 0.85);
+                }}
+                className="px-3 py-1.5 rounded-xl bg-zinc-100 dark:bg-zinc-900 text-xs font-semibold"
+                aria-label="Notification tone"
+              >
+                {MESSAGE_TONE_OPTIONS.map((opt) => (
+                  <option key={opt.id} value={opt.id}>{opt.label}</option>
+                ))}
+              </select>
+              <button
+                type="button"
+                onClick={() =>
+                  previewCallSound('message', myPrivate?.notificationTone || 'chime', myPrivate?.soundVolume ?? 0.85)
+                }
+                className="px-2.5 py-1.5 rounded-xl border border-zinc-200 dark:border-zinc-700 text-xs font-semibold inline-flex items-center gap-1"
+              >
+                <Volume2 className="w-3.5 h-3.5" /> Test
+              </button>
+            </div>
+          </div>
+
+          {/* Saved Default Chat Theme & Accent */}
+          <div className="pt-2 border-t border-zinc-100 dark:border-zinc-800 grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label className="block text-[11px] font-semibold text-zinc-500 mb-1">Default Message Theme</label>
+              <select
+                value={myPrivate?.defaultChatTheme || 'classic_minimal'}
+                onChange={(e) => updateSetting({ defaultChatTheme: e.target.value })}
+                className="w-full px-3 py-2 rounded-xl bg-zinc-100 dark:bg-zinc-900 text-xs font-semibold"
+              >
+                {CHAT_THEME_LIST.map((t) => (
+                  <option key={t.id} value={t.id}>{t.name}</option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="block text-[11px] font-semibold text-zinc-500 mb-1">Default Chat Accent Color</label>
+              <select
+                value={myPrivate?.defaultAccentColor || 'purple'}
+                onChange={(e) => updateSetting({ defaultAccentColor: e.target.value })}
+                className="w-full px-3 py-2 rounded-xl bg-zinc-100 dark:bg-zinc-900 text-xs font-semibold"
+              >
+                {ACCENT_COLOR_LIST.map((c) => (
+                  <option key={c.id} value={c.id}>{c.name}</option>
+                ))}
+              </select>
+            </div>
           </div>
         </div>
       </div>
@@ -2710,6 +3072,7 @@ export function SettingsView() {
 export function AdminDashboardView() {
   const { isAdmin, profilesList, friendships, notes, onlineUids, showToast } = useNexora();
   const [reports, setReports] = useState<ReportDoc[]>([]);
+  const [reportFilter, setReportFilter] = useState<'all' | 'open' | 'resolved' | 'dismissed'>('all');
   const [counts, setCounts] = useState({ posts: 0, reels: 0, stories: 0, requests: 0, calls: 0, communities: 0 });
   const [health, setHealth] = useState<{ ok: boolean; onlineUsersCount: number; uptimeSeconds: number; uploadedFiles: number; uploadBytes: number } | null>(null);
 
@@ -2777,6 +3140,8 @@ export function AdminDashboardView() {
     { label: 'Uploaded Media', value: health ? `${health.uploadedFiles} (${(health.uploadBytes / 1048576).toFixed(1)} MB)` : '—' },
   ];
 
+  const visibleReports = reportFilter === 'all' ? reports : reports.filter((r) => r.status === reportFilter);
+
   return (
     <div className="max-w-5xl mx-auto w-full space-y-6">
       <div className="flex items-center justify-between">
@@ -2836,22 +3201,66 @@ export function AdminDashboardView() {
       </div>
 
       {/* Moderation Reports */}
-      <div className="rounded-3xl bg-white dark:bg-[#131622] border border-zinc-200 dark:border-zinc-800 p-5">
-        <h2 className="text-sm font-semibold mb-3">Content & User Reports ({reports.length})</h2>
-        {reports.length === 0 ? (
-          <p className="text-xs text-zinc-500 py-6 text-center">No moderation reports submitted.</p>
+      <div className="rounded-3xl bg-white dark:bg-[#131622] border border-zinc-200 dark:border-zinc-800 p-5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 className="text-sm font-semibold">Content &amp; User Reports ({visibleReports.length})</h2>
+          <div className="flex items-center gap-1 bg-zinc-100 dark:bg-zinc-900 p-1 rounded-xl">
+            {(['all', 'open', 'resolved', 'dismissed'] as const).map((st) => (
+              <button
+                key={st}
+                type="button"
+                onClick={() => setReportFilter(st)}
+                className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold capitalize cursor-pointer ${
+                  reportFilter === st
+                    ? 'bg-white dark:bg-zinc-800 text-purple-600 shadow-xs'
+                    : 'text-zinc-500'
+                }`}
+              >
+                {st}
+              </button>
+            ))}
+          </div>
+        </div>
+        {visibleReports.length === 0 ? (
+          <p className="text-xs text-zinc-500 py-6 text-center">No moderation reports match this filter.</p>
         ) : (
           <div className="divide-y divide-zinc-100 dark:divide-zinc-800">
-            {reports.map((r) => (
-              <div key={r.id} className="py-3 flex items-center justify-between gap-3">
-                <div className="min-w-0">
-                  <p className="text-xs text-zinc-500 capitalize">
-                    {r.targetType} · Status: <span className="font-semibold text-zinc-900 dark:text-white">{r.status}</span>
-                  </p>
+            {visibleReports.map((r) => (
+              <div key={r.id} className="py-3 flex flex-wrap items-center justify-between gap-3">
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-1.5 text-xs text-zinc-500 capitalize">
+                    <span>{r.targetType}</span>
+                    {r.category && (
+                      <span className="px-2 py-0.5 rounded-md bg-rose-500/10 text-rose-600 dark:text-rose-400 text-[10px] font-bold">
+                        {r.category.replace('_', ' ')}
+                      </span>
+                    )}
+                    <span>
+                      · Status: <span className="font-semibold text-zinc-900 dark:text-white">{r.status}</span>
+                    </span>
+                  </div>
                   <p className="text-sm mt-0.5">{r.reason}</p>
+                  <p className="text-[10px] font-mono text-zinc-400 mt-0.5">Target ID: {r.targetId}</p>
                 </div>
                 {r.status === 'open' && (
-                  <div className="flex items-center gap-1.5 shrink-0">
+                  <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                    {(r.targetType === 'post' || r.targetType === 'reel') && (
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          try {
+                            await deleteDoc(doc(db, 'posts', r.targetId)).catch(() => {});
+                            await updateDoc(doc(db, 'reports', r.id), { status: 'resolved', updatedAt: serverTimestamp() });
+                            showToast('Reported content removed & report resolved.', 'success');
+                          } catch (err) {
+                            showToast(formatFirestoreError(err).message, 'error');
+                          }
+                        }}
+                        className="px-3 py-1.5 rounded-lg bg-red-600 text-white text-xs font-semibold inline-flex items-center gap-1"
+                      >
+                        <Trash2 className="w-3 h-3" /> Remove Content
+                      </button>
+                    )}
                     <button
                       onClick={async () => {
                         try {

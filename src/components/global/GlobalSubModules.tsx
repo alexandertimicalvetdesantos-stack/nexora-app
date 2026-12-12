@@ -1170,12 +1170,18 @@ export function LiveLocationModule({
 }) {
   const [consentChecked, setConsentChecked] = useState(false);
   const [durationMinutes, setDurationMinutes] = useState<number>(60);
+  const [audience, setAudience] = useState<'friends' | 'selected'>('friends');
+  const [selectedFriendUids, setSelectedFriendUids] = useState<string[]>([]);
   const [label, setLabel] = useState('');
   const [myShare, setMyShare] = useState<LocationShareDoc | null>(null);
   const [friendShares, setFriendShares] = useState<LocationShareDoc[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const watchIdRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    setSelectedFriendUids((prev) => prev.filter((id) => friendUids.includes(id)));
+  }, [friendUids]);
 
   // Subscribe to own share & active shares
   useEffect(() => {
@@ -1242,9 +1248,23 @@ export function LiveLocationModule({
     }
   };
 
+  const toggleSelectedFriend = (fUid: string) => {
+    setSelectedFriendUids((prev) =>
+      prev.includes(fUid) ? prev.filter((id) => id !== fUid) : [...prev, fUid].slice(0, 200)
+    );
+  };
+
   const startSharing = () => {
     if (!consentChecked) {
       setError('Please check the explicit consent box before sharing your live location.');
+      return;
+    }
+    const targetUids =
+      audience === 'selected'
+        ? selectedFriendUids.filter((id) => friendUids.includes(id)).slice(0, 200)
+        : friendUids.slice(0, 200);
+    if (audience === 'selected' && targetUids.length === 0) {
+      setError('Select at least one friend to share your location with.');
       return;
     }
     if (!navigator.geolocation) {
@@ -1266,8 +1286,8 @@ export function LiveLocationModule({
             accuracy: Math.round(pos.coords.accuracy || 0),
             label: label.trim().slice(0, 100),
             active: true,
-            audience: 'friends',
-            sharedWithUids: friendUids.slice(0, 200),
+            audience,
+            sharedWithUids: targetUids,
             durationMinutes,
             startedAtMs,
             expiresAtMs,
@@ -1304,7 +1324,7 @@ export function LiveLocationModule({
             </h3>
             <p className="text-xs text-slate-600 dark:text-slate-300 mt-0.5">
               Your location is <span className="font-bold">never</span> exposed automatically. Sharing is
-              strictly temporary, visible only to your mutual NEXORA friends, and can be stopped instantly.
+              strictly temporary, visible only to the mutual NEXORA friends you allow, and can be stopped instantly.
             </p>
           </div>
         </div>
@@ -1320,14 +1340,17 @@ export function LiveLocationModule({
             <div className="space-y-1">
               <div className="inline-flex items-center gap-1.5 text-xs font-bold text-emerald-700 dark:text-emerald-300">
                 <Radio className="w-4 h-4" />
-                Sharing Live with {friendUids.length} Mutual Friends · {remainingMinutes} min left
+                {myShare.audience === 'selected'
+                  ? `Sharing Live with ${myShare.sharedWithUids?.length || 0} Selected Friend(s)`
+                  : `Sharing Live with ${friendUids.length} Mutual Friends`}{' '}
+                · {remainingMinutes} min left
               </div>
               <div className="text-xs text-slate-600 dark:text-slate-300 font-mono">
                 {myShare.lat.toFixed(5)}°, {myShare.lng.toFixed(5)}°
                 {myShare.label ? ` · "${myShare.label}"` : ''}
               </div>
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               {onOpenInMaps && (
                 <button
                   type="button"
@@ -1339,6 +1362,14 @@ export function LiveLocationModule({
                   Open Map
                 </button>
               )}
+              <a
+                href={`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(`${myShare.lat},${myShare.lng}`)}`}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 px-3 py-2 text-xs font-bold text-slate-700 dark:text-slate-200"
+              >
+                Google Maps
+              </a>
               <button
                 type="button"
                 onClick={stopSharing}
@@ -1389,6 +1420,64 @@ export function LiveLocationModule({
               </div>
             </div>
 
+            {/* Privacy Audience Selector */}
+            <div className="space-y-2">
+              <label className="block text-[11px] font-semibold text-slate-500">Who Can See My Live Location</label>
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => setAudience('friends')}
+                  className={`rounded-xl py-2 px-3 text-xs font-bold border text-left ${
+                    audience === 'friends'
+                      ? 'bg-purple-600 text-white border-purple-600'
+                      : 'bg-slate-50 dark:bg-slate-950 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                  }`}
+                >
+                  All Mutual Friends ({friendUids.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAudience('selected')}
+                  className={`rounded-xl py-2 px-3 text-xs font-bold border text-left ${
+                    audience === 'selected'
+                      ? 'bg-purple-600 text-white border-purple-600'
+                      : 'bg-slate-50 dark:bg-slate-950 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                  }`}
+                >
+                  Selected Friends ({selectedFriendUids.length})
+                </button>
+              </div>
+              {audience === 'selected' && (
+                <div className="max-h-36 overflow-y-auto rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-2 space-y-1">
+                  {friendUids.length === 0 ? (
+                    <p className="text-[11px] text-slate-500 py-2 text-center">Add mutual friends first.</p>
+                  ) : (
+                    friendUids.map((fUid) => {
+                      const fp = profilesMap[fUid];
+                      const checked = selectedFriendUids.includes(fUid);
+                      return (
+                        <label
+                          key={fUid}
+                          className="flex items-center gap-2 px-2 py-1.5 rounded-lg hover:bg-white dark:hover:bg-slate-900 text-xs cursor-pointer"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() => toggleSelectedFriend(fUid)}
+                            className="accent-purple-600"
+                          />
+                          <span className="truncate font-medium text-slate-800 dark:text-slate-200">
+                            {fp?.displayName || 'NEXORA Friend'}
+                            {fp?.username ? ` (@${fp.username})` : ''}
+                          </span>
+                        </label>
+                      );
+                    })
+                  )}
+                </div>
+              )}
+            </div>
+
             <label className="flex items-start gap-2 text-xs text-slate-600 dark:text-slate-300 cursor-pointer">
               <input
                 type="checkbox"
@@ -1397,8 +1486,11 @@ export function LiveLocationModule({
                 className="mt-0.5 accent-purple-600"
               />
               <span>
-                I explicitly consent to share my current GPS coordinates temporarily with my mutual
-                NEXORA friends for {durationMinutes >= 60 ? `${durationMinutes / 60} hour(s)` : `${durationMinutes} minutes`}.
+                I explicitly consent to share my current GPS coordinates temporarily with{' '}
+                {audience === 'selected'
+                  ? `${selectedFriendUids.length} selected friend(s)`
+                  : 'my mutual NEXORA friends'}{' '}
+                for {durationMinutes >= 60 ? `${durationMinutes / 60} hour(s)` : `${durationMinutes} minutes`}.
               </span>
             </label>
 
@@ -1423,7 +1515,7 @@ export function LiveLocationModule({
         </div>
         {friendShares.length === 0 ? (
           <p className="text-xs text-slate-500 dark:text-slate-400">
-            None of your mutual friends are currently sharing their live location.
+            None of your mutual friends are currently sharing their live location with you.
           </p>
         ) : (
           <div className="space-y-2">
@@ -1433,7 +1525,7 @@ export function LiveLocationModule({
               return (
                 <div
                   key={fs.uid}
-                  className="flex items-center justify-between gap-3 rounded-2xl border border-slate-100 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 p-3"
+                  className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-100 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 p-3"
                 >
                   <div className="min-w-0">
                     <div className="text-sm font-bold text-slate-900 dark:text-white truncate">
@@ -1441,24 +1533,34 @@ export function LiveLocationModule({
                     </div>
                     <div className="text-xs text-slate-500 truncate">
                       {fs.label ? `${fs.label} · ` : ''}
-                      Expires in {minsLeft} min
+                      Expires in {minsLeft} min · {fs.lat.toFixed(4)}°, {fs.lng.toFixed(4)}°
                     </div>
                   </div>
-                  {onOpenInMaps && (
-                    <button
-                      type="button"
-                      onClick={() =>
-                        onOpenInMaps({
-                          lat: fs.lat,
-                          lng: fs.lng,
-                          label: p?.displayName || 'Friend Location',
-                        })
-                      }
-                      className="rounded-xl bg-purple-600 px-3 py-1.5 text-xs font-bold text-white shrink-0"
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {onOpenInMaps && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onOpenInMaps({
+                            lat: fs.lat,
+                            lng: fs.lng,
+                            label: p?.displayName || 'Friend Location',
+                          })
+                        }
+                        className="rounded-xl bg-purple-600 px-3 py-1.5 text-xs font-bold text-white"
+                      >
+                        View
+                      </button>
+                    )}
+                    <a
+                      href={`https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(`${fs.lat},${fs.lng}`)}`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs font-bold text-slate-700 dark:text-slate-200"
                     >
-                      Open in Maps
-                    </button>
-                  )}
+                      Directions
+                    </a>
+                  </div>
                 </div>
               );
             })}

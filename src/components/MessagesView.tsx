@@ -46,12 +46,25 @@ import {
   FileText,
   AlertCircle,
   RotateCcw,
+  MapPin,
+  Navigation,
+  ExternalLink,
+  Sparkles,
+  LocateFixed,
+  Folder,
+  FolderPlus,
+  CalendarClock,
+  AudioLines,
+  MicOff,
+  Loader2,
 } from 'lucide-react';
 import {
   collection,
   addDoc,
   doc,
+  setDoc,
   updateDoc,
+  deleteDoc,
   onSnapshot,
   query,
   where,
@@ -75,51 +88,36 @@ import {
   uploadMediaFiles,
   uploadMediaFilesWithProgress,
   callNexoraChatGpt,
+  transcribeAudioWithOpenAi,
   notifyMessageRecipients,
 } from '../lib/api';
+import {
+  VOICE_TO_TEXT_LANGUAGES,
+  isSpeechRecognitionSupported,
+  safeParseVaultJson,
+  startBrowserVoiceDictation,
+  type ChatFolderPayload,
+  type ScheduledMessagePayload,
+  type SpeechRecognitionController,
+} from '../lib/security';
+import {
+  CHAT_THEME_LIST,
+  ACCENT_COLOR_LIST,
+  getResolvedChatTheme,
+  getResolvedAccentColor,
+  type ChatThemeId,
+  type AccentColorId,
+} from '../lib/chatThemes';
 import { useNexora } from '../context/NexoraContext';
 import { Avatar } from './Avatar';
-import type { CallLogDoc, ConversationDoc, MessageDoc, PostDoc } from '../types';
-
-const CHAT_THEMES: Record<string, { label: string; bubble: string; swatch: string }> = {
-  purple: {
-    label: 'NEXORA Purple',
-    bubble: 'bg-purple-600 text-white',
-    swatch: 'bg-purple-600',
-  },
-  pink: {
-    label: 'Vibrant Pink',
-    bubble: 'bg-pink-500 text-white',
-    swatch: 'bg-pink-500',
-  },
-  orange: {
-    label: 'Solar Orange',
-    bubble: 'bg-orange-500 text-white',
-    swatch: 'bg-orange-500',
-  },
-  slate: {
-    label: 'Monochrome Slate',
-    bubble: 'bg-zinc-900 dark:bg-white text-white dark:text-zinc-950',
-    swatch: 'bg-zinc-800',
-  },
-  aurora: {
-    label: 'Aurora Gradient',
-    bubble: 'bg-gradient-to-br from-purple-600 via-pink-500 to-orange-500 text-white',
-    swatch: 'bg-gradient-to-br from-purple-600 to-orange-500',
-  },
-  ocean: {
-    label: 'Oceanic Blue',
-    bubble: 'bg-gradient-to-br from-indigo-600 to-cyan-500 text-white',
-    swatch: 'bg-gradient-to-br from-indigo-600 to-cyan-500',
-  },
-};
+import type { CallLogDoc, ConversationDoc, LocationPayload, MessageDoc, PostDoc } from '../types';
 
 const CHAT_WALLPAPERS: Array<{ id: string; label: string; bgClass: string; previewClass: string }> = [
   {
     id: 'default',
-    label: 'Clean Canvas',
-    bgClass: 'bg-zinc-50/70 dark:bg-[#0E111B]',
-    previewClass: 'bg-zinc-100 dark:bg-zinc-900',
+    label: 'Theme Default',
+    bgClass: '',
+    previewClass: 'bg-gradient-to-br from-purple-500/20 via-pink-500/15 to-orange-500/20 border border-dashed border-purple-400/50',
   },
   {
     id: 'aurora',
@@ -148,6 +146,28 @@ const CHAT_WALLPAPERS: Array<{ id: string; label: string; bgClass: string; previ
 ];
 
 const QUICK_REACTIONS = ['❤️', '😂', '😮', '😢', '😡', '👍', '🔥', '🎉'];
+
+const TRANSLATE_LANGUAGES = [
+  'English',
+  'Nepali',
+  'Hindi',
+  'Spanish',
+  'French',
+  'Arabic',
+  'Chinese',
+  'Japanese',
+  'Korean',
+  'German',
+  'Portuguese',
+];
+
+const FOLDER_DOT_CLASSES: Record<ChatFolderPayload['color'], string> = {
+  purple: 'bg-purple-500',
+  pink: 'bg-pink-500',
+  orange: 'bg-orange-500',
+  blue: 'bg-blue-500',
+  emerald: 'bg-emerald-500',
+};
 
 type CallFilter = 'all' | 'missed' | 'incoming' | 'outgoing' | 'audio' | 'video';
 
@@ -288,6 +308,19 @@ export function MessagesView({
   const [pendingAttachment, setPendingAttachment] = useState<PendingAttachment | null>(null);
   const [confirmClearChat, setConfirmClearChat] = useState(false);
   const [clearingChat, setClearingChat] = useState(false);
+  const [confirmDeleteConv, setConfirmDeleteConv] = useState(false);
+  const [deletingConv, setDeletingConv] = useState(false);
+  const [savingThemePrefs, setSavingThemePrefs] = useState(false);
+  const [previewThemeId, setPreviewThemeId] = useState<ChatThemeId>('classic_minimal');
+  const [previewAccentId, setPreviewAccentId] = useState<AccentColorId>('purple');
+  const [locationModalOpen, setLocationModalOpen] = useState(false);
+  const [locLat, setLocLat] = useState('');
+  const [locLng, setLocLng] = useState('');
+  const [locLabel, setLocLabel] = useState('');
+  const [locAddress, setLocAddress] = useState('');
+  const [locLiveMode, setLocLiveMode] = useState(false);
+  const [locLiveDuration, setLocLiveDuration] = useState<number>(60);
+  const [capturingGps, setCapturingGps] = useState(false);
   const [clearedConvAt, setClearedConvAt] = useState<Record<string, number>>(() => {
     try {
       const raw = localStorage.getItem('nexora_cleared_chats');
@@ -314,6 +347,38 @@ export function MessagesView({
   const typingTimerRef = useRef<number | null>(null);
   const msgRefs = useRef<Record<string, HTMLDivElement | null>>({});
 
+  // #6 Chat Folders & Multi-language Translation
+  const [chatFolders, setChatFolders] = useState<Array<{ id: string; data: ChatFolderPayload }>>([]);
+  const [activeFolderId, setActiveFolderId] = useState<string>('all');
+  const [foldersModalOpen, setFoldersModalOpen] = useState(false);
+  const [newFolderName, setNewFolderName] = useState('');
+  const [newFolderColor, setNewFolderColor] = useState<ChatFolderPayload['color']>('purple');
+  const [editingFolderId, setEditingFolderId] = useState<string | null>(null);
+  const [editingFolderName, setEditingFolderName] = useState('');
+  const [savingFolder, setSavingFolder] = useState(false);
+  const [translateLang, setTranslateLang] = useState('English');
+
+  // #5 Scheduled Messages
+  const [scheduledMsgs, setScheduledMsgs] = useState<Array<{ id: string; data: ScheduledMessagePayload }>>([]);
+  const [schedBannerExpanded, setSchedBannerExpanded] = useState(false);
+  const [scheduleMsgOpen, setScheduleMsgOpen] = useState(false);
+  const [scheduleMsgText, setScheduleMsgText] = useState('');
+  const [scheduleMsgAt, setScheduleMsgAt] = useState(() => {
+    const dt = new Date(Date.now() + 30 * 60 * 1000);
+    const pad = (n: number) => String(n).padStart(2, '0');
+    return `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(dt.getDate())}T${pad(dt.getHours())}:${pad(dt.getMinutes())}`;
+  });
+  const [savingScheduleMsg, setSavingScheduleMsg] = useState(false);
+
+  // #7 Voice-to-Text Dictation & Whisper Voice Message Transcription
+  const [dictatingMsg, setDictatingMsg] = useState(false);
+  const [dictateLangMsg, setDictateLangMsg] = useState('en-US');
+  const [interimMsgSpeech, setInterimMsgSpeech] = useState('');
+  const msgDictationRef = useRef<SpeechRecognitionController | null>(null);
+  const [transcriptMap, setTranscriptMap] = useState<Record<string, string>>({});
+  const [transcribingId, setTranscribingId] = useState<string | null>(null);
+  const [transcriptNoticeMap, setTranscriptNoticeMap] = useState<Record<string, string>>({});
+
   useEffect(() => {
     if (initialConversationId) {
       setSelectedConvId(initialConversationId);
@@ -331,6 +396,8 @@ export function MessagesView({
     setChatSearchQuery('');
     setSettingsOpen(false);
     setConfirmClearChat(false);
+    setConfirmDeleteConv(false);
+    setLocationModalOpen(false);
     setGroupAddOpen(false);
     setGroupMemberSearch('');
     setMediaGalleryOpen(false);
@@ -395,8 +462,53 @@ export function MessagesView({
       (err) => handleFirestoreError(err, OperationType.LIST, 'calls')
     );
 
-    return () => unsubCalls();
+    const unsubVault = onSnapshot(
+      query(collection(db, 'userVault', myUid, 'items'), limit(80)),
+      (snap) => {
+        const nextFolders: Array<{ id: string; data: ChatFolderPayload }> = [];
+        const nextSched: Array<{ id: string; data: ScheduledMessagePayload }> = [];
+        for (const itemDoc of snap.docs) {
+          const row = itemDoc.data() as { kind?: string; payloadJson?: string };
+          if (row.kind === 'chat_folder') {
+            const parsed = safeParseVaultJson<ChatFolderPayload | null>(row.payloadJson, null);
+            if (parsed && parsed.name) {
+              nextFolders.push({
+                id: itemDoc.id,
+                data: {
+                  name: parsed.name,
+                  color: parsed.color || 'purple',
+                  conversationIds: Array.isArray(parsed.conversationIds) ? parsed.conversationIds : [],
+                  createdAtMs: parsed.createdAtMs || 0,
+                },
+              });
+            }
+          } else if (row.kind === 'scheduled_message') {
+            const parsed = safeParseVaultJson<ScheduledMessagePayload | null>(row.payloadJson, null);
+            if (parsed && parsed.conversationId) {
+              nextSched.push({ id: itemDoc.id, data: parsed });
+            }
+          }
+        }
+        nextFolders.sort((a, b) => a.data.createdAtMs - b.data.createdAtMs);
+        nextSched.sort((a, b) => a.data.scheduledAtMs - b.data.scheduledAtMs);
+        setChatFolders(nextFolders);
+        setScheduledMsgs(nextSched);
+      },
+      () => {}
+    );
+
+    return () => {
+      unsubCalls();
+      unsubVault();
+    };
   }, [myUid]);
+
+  useEffect(() => {
+    return () => {
+      msgDictationRef.current?.stop();
+      msgDictationRef.current = null;
+    };
+  }, []);
 
   const activeConv = useMemo(
     () => conversations.find((c) => c.id === selectedConvId) || null,
@@ -405,7 +517,9 @@ export function MessagesView({
 
   useEffect(() => {
     setGroupNameDraft(activeConv?.title || '');
-  }, [activeConv?.id, activeConv?.title]);
+    setPreviewThemeId(getResolvedChatTheme(activeConv?.theme || myPrivate?.defaultChatTheme).id);
+    setPreviewAccentId(getResolvedAccentColor(activeConv?.accentColor || myPrivate?.defaultAccentColor).id);
+  }, [activeConv?.id, activeConv?.title, activeConv?.theme, activeConv?.accentColor, myPrivate?.defaultChatTheme, myPrivate?.defaultAccentColor]);
 
   // Clear unread counter whenever user opens/views active conversation
   useEffect(() => {
@@ -494,6 +608,7 @@ export function MessagesView({
     mediaUrl?: string;
     fileName?: string;
     durationSeconds?: number;
+    locationData?: LocationPayload;
     targetConv?: ConversationDoc;
     isForwarded?: boolean;
     forwardedFromName?: string;
@@ -535,6 +650,20 @@ export function MessagesView({
       return;
     }
 
+    const sanitizedLocation: LocationPayload | undefined =
+      payload.kind === 'location' && payload.locationData
+        ? {
+            lat: Number(payload.locationData.lat),
+            lng: Number(payload.locationData.lng),
+            ...(payload.locationData.label?.trim() ? { label: payload.locationData.label.trim().slice(0, 160) } : {}),
+            ...(payload.locationData.address?.trim() ? { address: payload.locationData.address.trim().slice(0, 200) } : {}),
+            ...(typeof payload.locationData.isLive === 'boolean' ? { isLive: payload.locationData.isLive } : {}),
+            ...(typeof payload.locationData.expiresAtMs === 'number' && payload.locationData.expiresAtMs > 0
+              ? { expiresAtMs: Math.round(payload.locationData.expiresAtMs) }
+              : {}),
+          }
+        : undefined;
+
     const isCurrentThread = conv.id === selectedConvId;
     const activeReplyId = payload.replyToIdOverride ?? (isCurrentThread ? replyTo?.id : undefined);
     const activeReplyText =
@@ -556,6 +685,7 @@ export function MessagesView({
           mediaUrl: payload.mediaUrl,
           fileName: payload.fileName,
           durationSeconds: payload.durationSeconds,
+          locationData: sanitizedLocation,
           replyToId: activeReplyId,
           replyToText: activeReplyText,
           isForwarded: payload.isForwarded,
@@ -575,18 +705,20 @@ export function MessagesView({
     const onlinePeers = conv.members.filter((m) => m !== myUid && onlineUids.has(m));
     const anyPeerOnline = onlinePeers.length > 0;
     const previewSummary = (
-      payload.text ||
-      (payload.kind === 'image'
-        ? 'Photo'
-        : payload.kind === 'video'
-        ? 'Video'
-        : payload.kind === 'voice'
-        ? 'Voice message'
-        : payload.fileName || `[${payload.kind}]`)
+      payload.kind === 'location'
+        ? `${sanitizedLocation?.isLive ? 'Live Location' : 'Location'}: ${sanitizedLocation?.label || payload.text || 'Shared pin'}`
+        : payload.text ||
+          (payload.kind === 'image'
+            ? 'Photo'
+            : payload.kind === 'video'
+            ? 'Video'
+            : payload.kind === 'voice'
+            ? 'Voice message'
+            : payload.fileName || `[${payload.kind}]`)
     ).slice(0, 300);
 
     try {
-      await addDoc(collection(db, 'conversations', conv.id, 'messages'), {
+      const msgRef = await addDoc(collection(db, 'conversations', conv.id, 'messages'), {
         senderUid: myUid,
         kind: payload.kind,
         text: payload.text.slice(0, 2000),
@@ -595,6 +727,7 @@ export function MessagesView({
         ...(typeof payload.durationSeconds === 'number'
           ? { durationSeconds: Math.min(3600, Math.max(0, Math.round(payload.durationSeconds))) }
           : {}),
+        ...(sanitizedLocation ? { locationData: sanitizedLocation } : {}),
         ...(activeReplyId ? { replyToId: activeReplyId, replyToText: (activeReplyText || '').slice(0, 200) } : {}),
         ...(payload.isForwarded
           ? { isForwarded: true, forwardedFromName: (payload.forwardedFromName || 'Friend').slice(0, 80) }
@@ -625,6 +758,7 @@ export function MessagesView({
         lastMessageText: previewSummary,
         lastMessageSenderUid: myUid,
         unreadByUid: nextUnread,
+        hiddenForUids: [],
         updatedAt: serverTimestamp(),
       });
 
@@ -635,7 +769,10 @@ export function MessagesView({
           conversationId: conv.id,
           recipientUids,
           senderName: myProfile?.displayName || user?.displayName || 'NEXORA Member',
+          senderPhoto: myProfile?.photoURL || user?.photoURL || '',
           previewText: previewSummary.slice(0, 160),
+          dedupeKey: `msg:${conv.id}:${msgRef.id}`,
+          actionUrl: `/?view=message&convId=${encodeURIComponent(conv.id)}`,
         }).catch(() => {});
       }
     } catch (err) {
@@ -842,6 +979,124 @@ export function MessagesView({
     }
   };
 
+  const handleHideConversationForMe = async () => {
+    if (!activeConv || !myUid || deletingConv) return;
+    setDeletingConv(true);
+    try {
+      await updateDoc(doc(db, 'conversations', activeConv.id), {
+        hiddenForUids: arrayUnion(myUid),
+        updatedAt: serverTimestamp(),
+      });
+      setConfirmDeleteConv(false);
+      setSettingsOpen(false);
+      setSelectedConvId(null);
+      showToast('Conversation removed from your inbox.', 'success');
+    } catch (err) {
+      showToast(formatFirestoreError(err).message, 'error');
+    } finally {
+      setDeletingConv(false);
+    }
+  };
+
+  const handleDeleteConversationPermanently = async () => {
+    if (!activeConv || !myUid || deletingConv) return;
+    setDeletingConv(true);
+    try {
+      const deletable = messages.filter((m) => !m._localState);
+      for (let i = 0; i < deletable.length; i += 400) {
+        const batch = writeBatch(db);
+        for (const m of deletable.slice(i, i + 400)) {
+          batch.delete(doc(db, 'conversations', activeConv.id, 'messages', m.id));
+        }
+        await batch.commit();
+      }
+      await deleteDoc(doc(db, 'conversations', activeConv.id));
+      setMessages([]);
+      setConfirmDeleteConv(false);
+      setSettingsOpen(false);
+      setSelectedConvId(null);
+      showToast('Conversation deleted permanently.', 'success');
+    } catch (err) {
+      showToast(formatFirestoreError(err).message, 'error');
+    } finally {
+      setDeletingConv(false);
+    }
+  };
+
+  const handleCaptureGpsLocation = () => {
+    if (!navigator.geolocation) {
+      showToast('Geolocation is not supported by this browser.', 'error');
+      return;
+    }
+    setCapturingGps(true);
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        setLocLat(pos.coords.latitude.toFixed(6));
+        setLocLng(pos.coords.longitude.toFixed(6));
+        if (!locLabel.trim()) setLocLabel('Current GPS Location');
+        setCapturingGps(false);
+      },
+      () => {
+        showToast('Location permission denied. You can also enter coordinates manually.', 'error');
+        setCapturingGps(false);
+      },
+      { enableHighAccuracy: true, timeout: 10000 }
+    );
+  };
+
+  const handleSendLocationMessage = async () => {
+    if (!activeConv || !myUid) return;
+    const latNum = Number(locLat.trim());
+    const lngNum = Number(locLng.trim());
+    if (!Number.isFinite(latNum) || latNum < -90 || latNum > 90) {
+      showToast('Enter a valid latitude between -90 and 90.', 'error');
+      return;
+    }
+    if (!Number.isFinite(lngNum) || lngNum < -180 || lngNum > 180) {
+      showToast('Enter a valid longitude between -180 and 180.', 'error');
+      return;
+    }
+    const cleanLabel = locLabel.trim().slice(0, 160) || (locLiveMode ? 'Live Location' : 'Pinned Location');
+    const cleanAddress = locAddress.trim().slice(0, 200);
+    const nowMs = Date.now();
+    const expiresAtMs = locLiveMode ? Math.round(nowMs + locLiveDuration * 60 * 1000) : undefined;
+
+    if (locLiveMode) {
+      const targetMembers = activeConv.members.filter((m) => m !== myUid).slice(0, 200);
+      await setDoc(doc(db, 'locationShares', myUid), {
+        uid: myUid,
+        lat: latNum,
+        lng: lngNum,
+        accuracy: 15,
+        label: cleanLabel.slice(0, 100),
+        active: true,
+        audience: 'selected',
+        sharedWithUids: targetMembers,
+        durationMinutes: locLiveDuration,
+        startedAtMs: nowMs,
+        expiresAtMs,
+        updatedAt: serverTimestamp(),
+      }).catch(() => {});
+    }
+
+    setLocationModalOpen(false);
+    await sendMessage({
+      kind: 'location',
+      text: cleanAddress ? `${cleanLabel} — ${cleanAddress}` : cleanLabel,
+      locationData: {
+        lat: latNum,
+        lng: lngNum,
+        label: cleanLabel,
+        ...(cleanAddress ? { address: cleanAddress } : {}),
+        isLive: locLiveMode,
+        ...(expiresAtMs ? { expiresAtMs } : {}),
+      },
+    });
+    setLocLabel('');
+    setLocAddress('');
+    setLocLiveMode(false);
+  };
+
   const handleTypingChange = (val: string) => {
     setMsgText(val);
     if (!selectedConvId || !activeConv) return;
@@ -1020,18 +1275,29 @@ export function MessagesView({
     return 0;
   };
 
-  const activeConvsCount = useMemo(
-    () => conversations.filter((c) => !(c.archivedByUids || []).includes(myUid)).length,
-    [conversations, myUid]
-  );
-  const archivedConvsCount = useMemo(
-    () => conversations.filter((c) => (c.archivedByUids || []).includes(myUid)).length,
+  const visibleConversations = useMemo(
+    () => conversations.filter((c) => !Array.isArray(c.hiddenForUids) || !c.hiddenForUids.includes(myUid)),
     [conversations, myUid]
   );
 
-  const filteredConvs = conversations.filter((c) => {
+  const activeConvsCount = useMemo(
+    () => visibleConversations.filter((c) => !(c.archivedByUids || []).includes(myUid)).length,
+    [visibleConversations, myUid]
+  );
+  const archivedConvsCount = useMemo(
+    () => visibleConversations.filter((c) => (c.archivedByUids || []).includes(myUid)).length,
+    [visibleConversations, myUid]
+  );
+
+  const activeFolder = useMemo(
+    () => chatFolders.find((f) => f.id === activeFolderId) || null,
+    [activeFolderId, chatFolders]
+  );
+
+  const filteredConvs = visibleConversations.filter((c) => {
     const isArchived = Array.isArray(c.archivedByUids) && c.archivedByUids.includes(myUid);
     if (chatBucket === 'archived' ? !isArchived : isArchived) return false;
+    if (activeFolder && !activeFolder.data.conversationIds.includes(c.id)) return false;
     const q = searchText.trim().toLowerCase();
     if (!q) return true;
     const d = getConvDisplay(c);
@@ -1041,9 +1307,17 @@ export function MessagesView({
     );
   });
 
+  const activeConvScheduledMsgs = useMemo(
+    () =>
+      selectedConvId
+        ? scheduledMsgs.filter((s) => s.data.conversationId === selectedConvId && s.data.status !== 'sent')
+        : [],
+    [scheduledMsgs, selectedConvId]
+  );
+
   const filteredCalls = useMemo(() => {
     return calls.filter((c) => {
-      if (callFilter === 'missed') return c.status === 'missed' || c.status === 'declined';
+      if (callFilter === 'missed') return c.status === 'missed' || c.status === 'declined' || c.status === 'rejected';
       if (callFilter === 'incoming') return c.calleeUid === myUid;
       if (callFilter === 'outgoing') return c.callerUid === myUid;
       if (callFilter === 'audio') return c.mode === 'audio';
@@ -1072,7 +1346,14 @@ export function MessagesView({
     .filter(Boolean);
 
   const sharedMedia = messages.filter((m) => !m.isDeleted && m.mediaUrl && (m.kind === 'image' || m.kind === 'video'));
-  const bubbleClass = (CHAT_THEMES[activeConv?.theme || 'purple'] || CHAT_THEMES.purple).bubble;
+  const resolvedTheme = useMemo(
+    () => getResolvedChatTheme(activeConv?.theme || myPrivate?.defaultChatTheme),
+    [activeConv?.theme, myPrivate?.defaultChatTheme]
+  );
+  const resolvedAccent = useMemo(
+    () => getResolvedAccentColor(activeConv?.accentColor || myPrivate?.defaultAccentColor),
+    [activeConv?.accentColor, myPrivate?.defaultAccentColor]
+  );
   const activeWallpaperPreset = CHAT_WALLPAPERS.find((w) => w.id === (activeConv?.wallpaper || 'default'));
   const customWallpaperUrl = !activeWallpaperPreset && isSafeUrl(activeConv?.wallpaper) ? activeConv?.wallpaper : null;
   const typingUsers = (selectedConvId ? typingByConv[selectedConvId] || [] : []).filter((u) => u !== myUid);
@@ -1099,7 +1380,8 @@ export function MessagesView({
         createdBy: myUid,
         lastMessageText: 'Group created',
         lastMessageSenderUid: myUid,
-        theme: 'purple',
+        theme: myPrivate?.defaultChatTheme || 'classic_minimal',
+        accentColor: myPrivate?.defaultAccentColor || 'purple',
         wallpaper: 'default',
         disappearingSeconds: 0,
         createdAt: serverTimestamp(),
@@ -1114,6 +1396,237 @@ export function MessagesView({
     } catch (err) {
       showToast(formatFirestoreError(err).message, 'error');
       handleFirestoreError(err, OperationType.CREATE, 'conversations');
+    }
+  };
+
+  const handleCreateChatFolder = async () => {
+    const clean = newFolderName.trim().slice(0, 40);
+    if (!clean || !myUid) return;
+    setSavingFolder(true);
+    try {
+      const payload: ChatFolderPayload = {
+        name: clean,
+        color: newFolderColor,
+        conversationIds: selectedConvId ? [selectedConvId] : [],
+        createdAtMs: Date.now(),
+      };
+      await addDoc(collection(db, 'userVault', myUid, 'items'), {
+        uid: myUid,
+        kind: 'chat_folder',
+        title: clean,
+        payloadJson: JSON.stringify(payload),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      setNewFolderName('');
+      showToast(`Folder "${clean}" created.`, 'success');
+    } catch (err) {
+      showToast(formatFirestoreError(err).message, 'error');
+    } finally {
+      setSavingFolder(false);
+    }
+  };
+
+  const handleRenameChatFolder = async (folder: { id: string; data: ChatFolderPayload }) => {
+    const clean = editingFolderName.trim().slice(0, 40);
+    if (!clean || !myUid) return;
+    setSavingFolder(true);
+    try {
+      await updateDoc(doc(db, 'userVault', myUid, 'items', folder.id), {
+        title: clean,
+        payloadJson: JSON.stringify({ ...folder.data, name: clean }),
+        updatedAt: serverTimestamp(),
+      });
+      setEditingFolderId(null);
+      setEditingFolderName('');
+      showToast('Folder renamed.', 'success');
+    } catch (err) {
+      showToast(formatFirestoreError(err).message, 'error');
+    } finally {
+      setSavingFolder(false);
+    }
+  };
+
+  const handleDeleteChatFolder = async (folderId: string) => {
+    if (!myUid) return;
+    setSavingFolder(true);
+    try {
+      await deleteDoc(doc(db, 'userVault', myUid, 'items', folderId));
+      if (activeFolderId === folderId) setActiveFolderId('all');
+      showToast('Folder deleted.', 'info');
+    } catch (err) {
+      showToast(formatFirestoreError(err).message, 'error');
+    } finally {
+      setSavingFolder(false);
+    }
+  };
+
+  const handleToggleConvInFolder = async (folder: { id: string; data: ChatFolderPayload }, convId: string) => {
+    if (!myUid) return;
+    const exists = folder.data.conversationIds.includes(convId);
+    const nextIds = exists
+      ? folder.data.conversationIds.filter((id) => id !== convId)
+      : Array.from(new Set([...folder.data.conversationIds, convId]));
+    try {
+      await updateDoc(doc(db, 'userVault', myUid, 'items', folder.id), {
+        payloadJson: JSON.stringify({ ...folder.data, conversationIds: nextIds }),
+        updatedAt: serverTimestamp(),
+      });
+    } catch (err) {
+      showToast(formatFirestoreError(err).message, 'error');
+    }
+  };
+
+  const handleSaveScheduledMessage = async () => {
+    if (!myUid || !activeConv) return;
+    const cleanText = scheduleMsgText.trim().slice(0, 2000);
+    if (!cleanText) {
+      showToast('Enter a message to schedule.', 'info');
+      return;
+    }
+    const scheduledMs = new Date(scheduleMsgAt).getTime();
+    if (!Number.isFinite(scheduledMs) || scheduledMs <= Date.now() + 30_000) {
+      showToast('Pick a future time at least 1 minute from now.', 'info');
+      return;
+    }
+    setSavingScheduleMsg(true);
+    try {
+      const display = getConvDisplay(activeConv);
+      const payload: ScheduledMessagePayload = {
+        conversationId: activeConv.id,
+        conversationTitle: display.name,
+        text: cleanText,
+        kind: 'text',
+        scheduledAtMs: scheduledMs,
+        status: 'scheduled',
+      };
+      await addDoc(collection(db, 'userVault', myUid, 'items'), {
+        uid: myUid,
+        kind: 'scheduled_message',
+        title: `To ${display.name}`.slice(0, 100),
+        payloadJson: JSON.stringify(payload),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      setScheduleMsgOpen(false);
+      setScheduleMsgText('');
+      setMsgText('');
+      showToast(`Message scheduled for ${new Date(scheduledMs).toLocaleString()}.`, 'success');
+    } catch (err) {
+      showToast(formatFirestoreError(err).message, 'error');
+    } finally {
+      setSavingScheduleMsg(false);
+    }
+  };
+
+  const handleSendScheduledNow = async (item: { id: string; data: ScheduledMessagePayload }) => {
+    if (!myUid || !activeConv) return;
+    try {
+      await sendMessage({ kind: 'text', text: item.data.text, targetConv: activeConv });
+      await updateDoc(doc(db, 'userVault', myUid, 'items', item.id), {
+        payloadJson: JSON.stringify({ ...item.data, status: 'sent' }),
+        updatedAt: serverTimestamp(),
+      });
+      showToast('Scheduled message sent now.', 'success');
+    } catch (err) {
+      showToast(formatFirestoreError(err).message, 'error');
+    }
+  };
+
+  const handleCancelScheduledMsg = async (itemId: string) => {
+    if (!myUid) return;
+    try {
+      await deleteDoc(doc(db, 'userVault', myUid, 'items', itemId));
+      showToast('Scheduled message cancelled.', 'info');
+    } catch (err) {
+      showToast(formatFirestoreError(err).message, 'error');
+    }
+  };
+
+  const toggleMsgDictation = () => {
+    if (dictatingMsg) {
+      msgDictationRef.current?.stop();
+      msgDictationRef.current = null;
+      setDictatingMsg(false);
+      setInterimMsgSpeech('');
+      return;
+    }
+    if (!isSpeechRecognitionSupported()) {
+      showToast('Browser voice dictation requires Chrome, Edge, or Safari speech support.', 'info');
+      return;
+    }
+    setDictatingMsg(true);
+    setInterimMsgSpeech('');
+    msgDictationRef.current = startBrowserVoiceDictation({
+      lang: dictateLangMsg,
+      onResult: (transcript, isFinal) => {
+        if (isFinal) {
+          setInterimMsgSpeech('');
+          setMsgText((prev) => `${prev}${prev && !prev.endsWith(' ') ? ' ' : ''}${transcript}`.slice(0, 2000));
+        } else {
+          setInterimMsgSpeech(transcript);
+        }
+      },
+      onError: (err) => {
+        showToast(err, 'info');
+        setDictatingMsg(false);
+        setInterimMsgSpeech('');
+      },
+      onEnd: () => {
+        setDictatingMsg(false);
+        setInterimMsgSpeech('');
+        msgDictationRef.current = null;
+      },
+    });
+  };
+
+  const handleTranscribeVoiceMessage = async (m: MessageDoc) => {
+    if (!m.mediaUrl) return;
+    if (transcriptMap[m.id]) {
+      setTranscriptMap((prev) => {
+        const next = { ...prev };
+        delete next[m.id];
+        return next;
+      });
+      return;
+    }
+    setTranscribingId(m.id);
+    setTranscriptNoticeMap((prev) => {
+      const next = { ...prev };
+      delete next[m.id];
+      return next;
+    });
+    try {
+      let res: { text: string };
+      if (m.mediaUrl.startsWith('/uploads/')) {
+        res = await transcribeAudioWithOpenAi({ uploadUrl: m.mediaUrl });
+      } else {
+        const resp = await fetch(m.mediaUrl);
+        const blob = await resp.blob();
+        const base64 = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onloadend = () => {
+            const out = String(reader.result || '');
+            const idx = out.indexOf(',');
+            resolve(idx >= 0 ? out.slice(idx + 1) : out);
+          };
+          reader.onerror = () => reject(new Error('Could not read audio clip.'));
+          reader.readAsDataURL(blob);
+        });
+        res = await transcribeAudioWithOpenAi({
+          data: base64,
+          mimeType: blob.type || 'audio/webm',
+        });
+      }
+      setTranscriptMap((prev) => ({ ...prev, [m.id]: res.text }));
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Transcription unavailable.';
+      const friendly = msg.toLowerCase().includes('api_key') || msg.toLowerCase().includes('configured')
+        ? 'Voice clip transcription needs OPENAI_API_KEY configured on the server. Live mic dictation works locally.'
+        : msg;
+      setTranscriptNoticeMap((prev) => ({ ...prev, [m.id]: friendly }));
+    } finally {
+      setTranscribingId(null);
     }
   };
 
@@ -1163,7 +1676,7 @@ export function MessagesView({
                 sideTab === 'chats' ? 'bg-white dark:bg-zinc-800 text-zinc-950 dark:text-white shadow-sm' : 'text-zinc-500'
               }`}
             >
-              Chats ({conversations.length})
+              Chats ({visibleConversations.length})
             </button>
             <button
               onClick={() => setSideTab('calls')}
@@ -1207,6 +1720,44 @@ export function MessagesView({
                   }`}
                 >
                   Archived ({archivedConvsCount})
+                </button>
+              </div>
+              {/* Chat Folders Strip (#6) */}
+              <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pt-0.5">
+                <button
+                  type="button"
+                  onClick={() => setActiveFolderId('all')}
+                  className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold shrink-0 transition-colors ${
+                    activeFolderId === 'all'
+                      ? 'bg-zinc-900 dark:bg-white text-white dark:text-zinc-950'
+                      : 'bg-zinc-100 dark:bg-zinc-900 text-zinc-600 dark:text-zinc-400'
+                  }`}
+                >
+                  All
+                </button>
+                {chatFolders.map((f) => (
+                  <button
+                    key={f.id}
+                    type="button"
+                    onClick={() => setActiveFolderId(f.id)}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold shrink-0 inline-flex items-center gap-1.5 transition-colors ${
+                      activeFolderId === f.id
+                        ? 'bg-purple-600 text-white'
+                        : 'bg-zinc-100 dark:bg-zinc-900 text-zinc-700 dark:text-zinc-300'
+                    }`}
+                  >
+                    <span className={`w-2 h-2 rounded-full ${FOLDER_DOT_CLASSES[f.data.color] || 'bg-purple-500'}`} />
+                    <span className="truncate max-w-[90px]">{f.data.name}</span>
+                    <span className="opacity-70 text-[10px]">{f.data.conversationIds.length}</span>
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  onClick={() => setFoldersModalOpen(true)}
+                  title="Manage chat folders"
+                  className="px-2 py-1 rounded-lg border border-dashed border-zinc-300 dark:border-zinc-700 text-[11px] font-semibold text-zinc-500 hover:text-purple-600 shrink-0 inline-flex items-center gap-1"
+                >
+                  <FolderPlus className="w-3 h-3" /> Folders
                 </button>
               </div>
             </div>
@@ -1339,9 +1890,21 @@ export function MessagesView({
               const otherUid = call.callerUid === myUid ? call.calleeUid : call.callerUid;
               const p = profilesMap[otherUid];
               const outgoing = call.callerUid === myUid;
-              const missed = call.status === 'missed' || call.status === 'declined';
+              const missed = call.status === 'missed' || call.status === 'declined' || call.status === 'rejected';
               const durLabel = formatCallDuration(call.durationSeconds);
               const dateTimeLabel = formatExactDateTime(call.createdAt);
+              const statusLabel =
+                call.status === 'rejected'
+                  ? 'Rejected'
+                  : call.status === 'declined'
+                  ? 'Declined'
+                  : call.status === 'missed'
+                  ? 'Missed'
+                  : call.status === 'calling'
+                  ? 'Calling'
+                  : call.status === 'ringing'
+                  ? 'Ringing'
+                  : call.status;
               return (
                 <div key={call.id} className="p-3.5 flex items-center justify-between gap-3">
                   <div className="flex items-center gap-3 min-w-0">
@@ -1365,7 +1928,7 @@ export function MessagesView({
                         )}
                         <span className="truncate">
                           {outgoing ? 'Outgoing' : 'Incoming'} {call.mode === 'video' ? 'Video' : 'Audio'}
-                          {durLabel ? ` · ${durLabel}` : ` · ${call.status}`}
+                          {durLabel ? ` · ${durLabel}` : ` · ${statusLabel}`}
                         </span>
                       </p>
                       {dateTimeLabel && (
@@ -1401,8 +1964,8 @@ export function MessagesView({
       {/* Right Pane: Active Chat Thread */}
       <div
         className={`lg:col-span-8 flex flex-col min-h-0 min-w-0 relative ${
-          selectedConvId ? 'flex' : 'hidden lg:flex'
-        }`}
+          activeConv ? `${resolvedTheme.shellClass} ${resolvedTheme.fontClass}` : ''
+        } ${selectedConvId ? 'flex' : 'hidden lg:flex'}`}
       >
         {!activeConv ? (
           <div className="flex-1 flex flex-col items-center justify-center p-8 text-center text-zinc-500">
@@ -1413,7 +1976,7 @@ export function MessagesView({
             <p className="text-sm max-w-xs mt-1">
               {pendingSharePost
                 ? 'Choose a conversation to share the post into.'
-                : 'Real-time messages, reactions, replies, forwarding, wallpapers, voice notes, and WebRTC calls.'}
+                : 'Real-time messages, 15 visual chat themes, 10 accent colors, location pins, voice notes, and WebRTC calls.'}
             </p>
           </div>
         ) : (
@@ -1421,13 +1984,16 @@ export function MessagesView({
             {/* Thread Header */}
             {(() => {
               const info = getConvDisplay(activeConv);
+              const headerBtnTone = resolvedTheme.isDark
+                ? 'text-white/80 hover:bg-white/10'
+                : 'text-zinc-600 dark:text-zinc-300 hover:bg-black/5 dark:hover:bg-white/10';
               return (
-                <div className="px-2.5 sm:px-4 py-2.5 sm:py-3 border-b border-zinc-200 dark:border-zinc-800 flex items-center justify-between gap-1.5 sm:gap-2 bg-white dark:bg-[#131622] z-10 min-w-0">
+                <div className={`px-2.5 sm:px-4 py-2.5 sm:py-3 flex items-center justify-between gap-1.5 sm:gap-2 z-10 min-w-0 ${resolvedTheme.headerClass}`}>
                   <div className="flex items-center gap-2 sm:gap-3 min-w-0">
                     <button
                       type="button"
                       onClick={() => setSelectedConvId(null)}
-                      className="lg:hidden p-1.5 sm:p-2 rounded-xl hover:bg-zinc-100 dark:hover:bg-zinc-800 shrink-0 touch-manipulation cursor-pointer"
+                      className={`lg:hidden p-1.5 sm:p-2 rounded-xl shrink-0 touch-manipulation cursor-pointer ${headerBtnTone}`}
                       aria-label="Back to chats"
                     >
                       <ArrowLeft className="w-5 h-5" />
@@ -1442,10 +2008,10 @@ export function MessagesView({
                     />
                     <div className="min-w-0">
                       <div className="flex items-center gap-1.5">
-                        <p className="text-sm font-semibold truncate text-zinc-950 dark:text-white">{info.name}</p>
-                        {activeIsMuted && <BellOff className="w-3.5 h-3.5 text-zinc-400 shrink-0" />}
+                        <p className={`text-sm font-semibold truncate ${resolvedTheme.headerTextClass}`}>{info.name}</p>
+                        {activeIsMuted && <BellOff className={`w-3.5 h-3.5 shrink-0 ${resolvedTheme.headerSubClass}`} />}
                       </div>
-                      <p className={`text-[11px] truncate ${typingUsers.length > 0 ? 'text-purple-600 dark:text-purple-400 font-semibold' : 'text-zinc-500'}`}>
+                      <p className={`text-[11px] truncate ${typingUsers.length > 0 ? `${resolvedAccent.accentTextClass} font-semibold` : resolvedTheme.headerSubClass}`}>
                         {typingUsers.length > 0
                           ? 'Typing...'
                           : activeConv.isGroup
@@ -1463,7 +2029,7 @@ export function MessagesView({
                           type="button"
                           onClick={() => startCall(info.peerUid!, 'audio')}
                           title="Audio Call"
-                          className="min-h-[36px] min-w-[36px] sm:min-h-[38px] sm:min-w-[38px] rounded-xl hover:bg-zinc-100 dark:hover:bg-zinc-800 flex items-center justify-center text-purple-600 dark:text-purple-400 touch-manipulation cursor-pointer"
+                          className={`min-h-[36px] min-w-[36px] sm:min-h-[38px] sm:min-w-[38px] rounded-xl flex items-center justify-center touch-manipulation cursor-pointer ${headerBtnTone}`}
                         >
                           <Phone className="w-4 h-4" />
                         </button>
@@ -1471,7 +2037,7 @@ export function MessagesView({
                           type="button"
                           onClick={() => startCall(info.peerUid!, 'video')}
                           title="Video Call"
-                          className="min-h-[36px] min-w-[36px] sm:min-h-[38px] sm:min-w-[38px] rounded-xl hover:bg-zinc-100 dark:hover:bg-zinc-800 flex items-center justify-center text-pink-500 touch-manipulation cursor-pointer"
+                          className={`min-h-[36px] min-w-[36px] sm:min-h-[38px] sm:min-w-[38px] rounded-xl flex items-center justify-center touch-manipulation cursor-pointer ${headerBtnTone}`}
                         >
                           <Video className="w-4 h-4" />
                         </button>
@@ -1486,7 +2052,7 @@ export function MessagesView({
                       }}
                       title="Search in conversation"
                       className={`min-h-[36px] min-w-[36px] sm:min-h-[38px] sm:min-w-[38px] rounded-xl flex items-center justify-center touch-manipulation cursor-pointer ${
-                        chatSearchOpen ? 'bg-purple-600/15 text-purple-600 dark:text-purple-400' : 'hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-500'
+                        chatSearchOpen ? resolvedAccent.softTintClass : headerBtnTone
                       }`}
                     >
                       <Search className="w-4 h-4" />
@@ -1496,7 +2062,7 @@ export function MessagesView({
                       onClick={() => setMediaGalleryOpen((o) => !o)}
                       title="Shared Media Gallery"
                       className={`min-h-[36px] min-w-[36px] sm:min-h-[38px] sm:min-w-[38px] rounded-xl flex items-center justify-center touch-manipulation cursor-pointer ${
-                        mediaGalleryOpen ? 'bg-purple-600/15 text-purple-600 dark:text-purple-400' : 'hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-500'
+                        mediaGalleryOpen ? resolvedAccent.softTintClass : headerBtnTone
                       }`}
                     >
                       <ImageIcon className="w-4 h-4" />
@@ -1504,8 +2070,8 @@ export function MessagesView({
                     <button
                       type="button"
                       onClick={() => setSettingsOpen(true)}
-                      title="Theme, Wallpaper, Mute & Archive"
-                      className="min-h-[36px] min-w-[36px] sm:min-h-[38px] sm:min-w-[38px] rounded-xl hover:bg-zinc-100 dark:hover:bg-zinc-800 flex items-center justify-center text-zinc-500 touch-manipulation cursor-pointer"
+                      title="15 Themes, 10 Accent Colors, Wallpaper & Controls"
+                      className={`min-h-[36px] min-w-[36px] sm:min-h-[38px] sm:min-w-[38px] rounded-xl flex items-center justify-center touch-manipulation cursor-pointer ${headerBtnTone}`}
                     >
                       <SlidersHorizontal className="w-4 h-4" />
                     </button>
@@ -1604,6 +2170,67 @@ export function MessagesView({
               </div>
             )}
 
+            {/* Pending Scheduled Messages Banner (#5) */}
+            {activeConvScheduledMsgs.length > 0 && !mediaGalleryOpen && (
+              <div className="px-3.5 py-2 border-b border-zinc-200 dark:border-zinc-800 bg-indigo-500/5 dark:bg-indigo-500/10 z-10">
+                <div className="flex items-center justify-between gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setSchedBannerExpanded((v) => !v)}
+                    className="flex items-center gap-1.5 text-xs font-semibold text-indigo-700 dark:text-indigo-300"
+                  >
+                    <CalendarClock className="w-3.5 h-3.5" />
+                    <span>{activeConvScheduledMsgs.length} scheduled message{activeConvScheduledMsgs.length > 1 ? 's' : ''}</span>
+                    {schedBannerExpanded ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setScheduleMsgText(msgText);
+                      setScheduleMsgOpen(true);
+                    }}
+                    className="text-[11px] font-semibold text-purple-600 dark:text-purple-400 hover:underline"
+                  >
+                    + New
+                  </button>
+                </div>
+                {schedBannerExpanded && (
+                  <div className="mt-2 space-y-1.5 max-h-36 overflow-y-auto">
+                    {activeConvScheduledMsgs.map((item) => (
+                      <div
+                        key={item.id}
+                        className="p-2 rounded-xl bg-white/80 dark:bg-zinc-900/90 border border-zinc-200 dark:border-zinc-800 flex items-center justify-between gap-2 text-xs"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <p className="truncate font-medium">{item.data.text}</p>
+                          <p className="text-[10px] text-zinc-500">
+                            {new Date(item.data.scheduledAtMs).toLocaleString()}
+                            {item.data.status === 'failed' && ` · ${item.data.errorText || 'Retry needed'}`}
+                          </p>
+                        </div>
+                        <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => void handleSendScheduledNow(item)}
+                            className="px-2 py-1 rounded-lg nexora-gradient text-white text-[10px] font-semibold"
+                          >
+                            Send
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleCancelScheduledMsg(item.id)}
+                            className="px-2 py-1 rounded-lg bg-zinc-100 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-300 text-[10px] font-semibold"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
             {/* Shared Media Gallery Drawer */}
             {mediaGalleryOpen ? (
               <div className="flex-1 overflow-y-auto p-4">
@@ -1635,18 +2262,35 @@ export function MessagesView({
                 )}
               </div>
             ) : (
-              /* Messages List with Wallpaper */
-              <div className={`flex-1 overflow-y-auto p-4 space-y-3 relative ${activeWallpaperPreset?.bgClass || CHAT_WALLPAPERS[0].bgClass}`}>
-                {customWallpaperUrl && (
-                  <img
-                    src={customWallpaperUrl}
-                    alt="Chat wallpaper"
-                    className="absolute inset-0 w-full h-full object-cover opacity-20 pointer-events-none select-none"
+              /* Messages List with Theme Canvas + Decorative Pattern + Optional Wallpaper */
+              <div
+                className={`flex-1 overflow-y-auto relative ${
+                  activeWallpaperPreset && activeWallpaperPreset.id !== 'default'
+                    ? activeWallpaperPreset.bgClass
+                    : resolvedTheme.canvasClass
+                }`}
+              >
+                <div className="relative min-h-full p-3 sm:p-4">
+                  <div
+                    aria-hidden="true"
+                    className="pointer-events-none select-none absolute inset-0"
+                    style={resolvedTheme.patternStyle}
                   />
-                )}
-                <div className="relative z-[1] space-y-3">
+                  {customWallpaperUrl && (
+                    <img
+                      src={customWallpaperUrl}
+                      alt="Chat wallpaper"
+                      className="absolute inset-0 w-full h-full object-cover opacity-25 pointer-events-none select-none"
+                    />
+                  )}
+                  <div className={`relative z-[1] ${resolvedTheme.listClass}`}>
                   {messages.length === 0 ? (
-                    <p className="text-xs text-zinc-500 text-center py-14">No messages yet. Say hello!</p>
+                    <div className="text-center py-14 space-y-1.5">
+                      <span className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[10px] font-semibold ${resolvedTheme.badgeClass}`}>
+                        <Sparkles className="w-3 h-3" /> {resolvedTheme.name} · {resolvedAccent.name}
+                      </span>
+                      <p className={`text-xs ${resolvedTheme.metaTextClass}`}>No messages yet. Say hello!</p>
+                    </div>
                   ) : (
                     messages.map((m) => {
                       const mine = m.senderUid === myUid;
@@ -1684,15 +2328,16 @@ export function MessagesView({
                           }`}
                         >
                           {!mine && activeConv.isGroup && (
-                            <span className="text-[10px] text-zinc-500 ml-1 mb-0.5">{sender?.displayName}</span>
+                            <span className={`text-[10px] ml-1 mb-0.5 ${resolvedTheme.metaTextClass}`}>{sender?.displayName}</span>
                           )}
                           <div className={`flex items-end gap-1.5 max-w-[85%] ${mine ? 'flex-row-reverse' : 'flex-row'}`}>
                             <div
                               onClick={() => !m.isDeleted && !m._localState && setActionMsg(m)}
-                              className={`rounded-2xl px-3.5 py-2.5 text-sm relative cursor-pointer ${
+                              style={mine ? resolvedAccent.outgoingGradientStyle : undefined}
+                              className={`px-3.5 py-2.5 text-sm relative cursor-pointer ${
                                 mine
-                                  ? bubbleClass
-                                  : 'bg-white dark:bg-[#191D2D] border border-zinc-200 dark:border-zinc-800 text-zinc-900 dark:text-zinc-100'
+                                  ? `${resolvedTheme.outgoingBubbleBaseClass} ${resolvedAccent.outgoingTextClass}`
+                                  : resolvedTheme.incomingBubbleClass
                               }`}
                             >
                               {m.isForwarded && !m.isDeleted && (
@@ -1739,12 +2384,37 @@ export function MessagesView({
                                     />
                                   )}
                                   {m.kind === 'voice' && m.mediaUrl && isSafeUrl(m.mediaUrl) && (
-                                    <div onClick={(e) => e.stopPropagation()} className="space-y-1 mb-1">
+                                    <div onClick={(e) => e.stopPropagation()} className="space-y-1.5 mb-1">
                                       <audio src={m.mediaUrl} controls className="max-w-[230px] h-9" />
-                                      {typeof m.durationSeconds === 'number' && m.durationSeconds > 0 && (
-                                        <span className="text-[10px] opacity-75 block">
-                                          Voice note · {formatCallDuration(m.durationSeconds)}
-                                        </span>
+                                      <div className="flex items-center justify-between gap-2">
+                                        {typeof m.durationSeconds === 'number' && m.durationSeconds > 0 && (
+                                          <span className="text-[10px] opacity-75">
+                                            Voice note · {formatCallDuration(m.durationSeconds)}
+                                          </span>
+                                        )}
+                                        <button
+                                          type="button"
+                                          disabled={transcribingId === m.id}
+                                          onClick={() => void handleTranscribeVoiceMessage(m)}
+                                          className="text-[10px] font-semibold px-2 py-0.5 rounded-md bg-black/15 hover:bg-black/25 inline-flex items-center gap-1 disabled:opacity-50"
+                                        >
+                                          {transcribingId === m.id ? (
+                                            <Loader2 className="w-2.5 h-2.5 animate-spin" />
+                                          ) : (
+                                            <AudioLines className="w-2.5 h-2.5" />
+                                          )}
+                                          {transcriptMap[m.id] ? 'Hide text' : 'Transcribe'}
+                                        </button>
+                                      </div>
+                                      {transcriptMap[m.id] && (
+                                        <p className="text-xs rounded-lg bg-black/15 px-2.5 py-1.5 leading-snug">
+                                          {transcriptMap[m.id]}
+                                        </p>
+                                      )}
+                                      {transcriptNoticeMap[m.id] && (
+                                        <p className="text-[11px] rounded-lg bg-amber-500/20 px-2.5 py-1 leading-snug">
+                                          {transcriptNoticeMap[m.id]}
+                                        </p>
                                       )}
                                     </div>
                                   )}
@@ -1758,7 +2428,56 @@ export function MessagesView({
                                       <Download className="w-3.5 h-3.5" /> {m.fileName || 'Download file'}
                                     </a>
                                   )}
-                                  {m.text && m.kind !== 'file' && m.kind !== 'voice' && (
+                                  {m.kind === 'location' && m.locationData && (
+                                    <div
+                                      onClick={(e) => e.stopPropagation()}
+                                      className="rounded-xl bg-black/15 dark:bg-black/25 p-2.5 space-y-2 min-w-[210px] max-w-[260px]"
+                                    >
+                                      <div className="flex items-start gap-2">
+                                        <div className="w-7 h-7 rounded-lg bg-white/20 flex items-center justify-center shrink-0 mt-0.5">
+                                          <MapPin className="w-4 h-4" />
+                                        </div>
+                                        <div className="min-w-0 flex-1">
+                                          <p className="text-xs font-bold leading-snug truncate">
+                                            {m.locationData.label || 'Shared Location'}
+                                          </p>
+                                          {m.locationData.address && (
+                                            <p className="text-[11px] opacity-85 truncate">{m.locationData.address}</p>
+                                          )}
+                                          <p className="text-[10px] font-mono opacity-80 mt-0.5">
+                                            {Number(m.locationData.lat).toFixed(5)}°, {Number(m.locationData.lng).toFixed(5)}°
+                                          </p>
+                                        </div>
+                                      </div>
+                                      {m.locationData.isLive && (
+                                        <div className="text-[10px] font-semibold px-2 py-0.5 rounded-md bg-emerald-500/25 inline-flex items-center gap-1">
+                                          <span className="w-1.5 h-1.5 rounded-full bg-emerald-300 animate-pulse" />
+                                          {m.locationData.expiresAtMs && m.locationData.expiresAtMs > Date.now()
+                                            ? `Live · ${Math.max(1, Math.ceil((m.locationData.expiresAtMs - Date.now()) / 60000))}m left`
+                                            : 'Live location session ended'}
+                                        </div>
+                                      )}
+                                      <div className="grid grid-cols-2 gap-1.5 pt-0.5">
+                                        <a
+                                          href={`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(`${m.locationData.lat},${m.locationData.lng}`)}`}
+                                          target="_blank"
+                                          rel="noopener noreferrer"
+                                          className="py-1.5 px-2 rounded-lg bg-white/20 hover:bg-white/30 text-[11px] font-semibold flex items-center justify-center gap-1"
+                                        >
+                                          <ExternalLink className="w-3 h-3" /> View Map
+                                        </a>
+                                        <a
+                                          href={`https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(`${m.locationData.lat},${m.locationData.lng}`)}`}
+                                          target="_blank"
+                                          rel="noopener noreferrer"
+                                          className="py-1.5 px-2 rounded-lg bg-white/20 hover:bg-white/30 text-[11px] font-semibold flex items-center justify-center gap-1"
+                                        >
+                                          <Navigation className="w-3 h-3" /> Directions
+                                        </a>
+                                      </div>
+                                    </div>
+                                  )}
+                                  {m.text && m.kind !== 'file' && m.kind !== 'voice' && m.kind !== 'location' && (
                                     <p className="whitespace-pre-wrap break-words leading-snug">
                                       {translatedMap[m.id] || m.text}
                                     </p>
@@ -1803,10 +2522,10 @@ export function MessagesView({
                           </div>
 
                           {/* Metadata & Receipts */}
-                          <div className="flex items-center gap-2 mt-1 px-1 text-[10px] text-zinc-400">
+                          <div className={`flex items-center gap-2 mt-1 px-1 text-[10px] ${resolvedTheme.metaTextClass}`}>
                             <span>{formatMessageTime(m.createdAt)}</span>
                             {isPinned && (
-                              <span className="inline-flex items-center gap-0.5 text-purple-600 dark:text-purple-400 font-semibold">
+                              <span className={`inline-flex items-center gap-0.5 font-semibold ${resolvedAccent.accentTextClass}`}>
                                 <Pin className="w-2.5 h-2.5" /> Pinned
                               </span>
                             )}
@@ -1837,6 +2556,7 @@ export function MessagesView({
                                           mediaUrl: m.mediaUrl,
                                           fileName: m.fileName,
                                           durationSeconds: m.durationSeconds,
+                                          locationData: m.locationData,
                                           isForwarded: m.isForwarded,
                                           forwardedFromName: m.forwardedFromName,
                                           retryTempId: m.id,
@@ -1895,12 +2615,13 @@ export function MessagesView({
                   )}
                   <div ref={bottomRef} />
                 </div>
+                </div>
               </div>
             )}
 
             {/* Composer */}
             {!mediaGalleryOpen && (
-              <div className="p-2.5 sm:p-3 border-t border-zinc-200 dark:border-zinc-800 space-y-2 bg-white dark:bg-[#131622] min-w-0">
+              <div className={`p-2 sm:p-3 space-y-2 min-w-0 ${resolvedTheme.composerWrapClass}`}>
                 {activeChatRestriction && (
                   <div className="flex items-center gap-2 text-xs px-3 py-2 rounded-xl bg-amber-500/10 border border-amber-500/25 text-amber-700 dark:text-amber-300">
                     <AlertCircle className="w-4 h-4 shrink-0" />
@@ -1928,7 +2649,7 @@ export function MessagesView({
                 )}
 
                 {pendingAttachment && (
-                  <div className="rounded-2xl bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 p-2.5 space-y-2">
+                  <div className="rounded-2xl bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 p-2.5 space-y-2 text-zinc-900 dark:text-white">
                     <div className="flex items-center gap-3">
                       {pendingAttachment.kind === 'image' ? (
                         <img
@@ -1999,6 +2720,65 @@ export function MessagesView({
                   </div>
                 )}
 
+                {/* Compact Dictation (#7) & Schedule (#5) Utility Bar — keeps 360px Send button spacious */}
+                <div className="flex items-center justify-between gap-2 text-[11px]">
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <button
+                      type="button"
+                      disabled={Boolean(activeChatRestriction)}
+                      onClick={toggleMsgDictation}
+                      className={`px-2 py-1 rounded-lg font-semibold inline-flex items-center gap-1 shrink-0 transition-colors disabled:opacity-40 ${
+                        dictatingMsg
+                          ? 'bg-red-600 text-white animate-pulse'
+                          : resolvedTheme.isDark
+                          ? 'bg-white/10 text-white/85 hover:bg-white/15'
+                          : 'bg-black/5 dark:bg-white/10 text-zinc-700 dark:text-zinc-200'
+                      }`}
+                    >
+                      {dictatingMsg ? <MicOff className="w-3 h-3" /> : <AudioLines className="w-3 h-3 text-purple-500" />}
+                      <span>{dictatingMsg ? 'Stop' : 'Dictate'}</span>
+                    </button>
+                    <select
+                      value={dictateLangMsg}
+                      onChange={(e) => setDictateLangMsg(e.target.value)}
+                      aria-label="Voice-to-text language"
+                      className={`px-1.5 py-1 rounded-lg text-[10px] font-medium max-w-[115px] ${
+                        resolvedTheme.isDark
+                          ? 'bg-white/10 text-white/85'
+                          : 'bg-black/5 dark:bg-white/10 text-zinc-700 dark:text-zinc-200'
+                      }`}
+                    >
+                      {VOICE_TO_TEXT_LANGUAGES.map((l) => (
+                        <option key={l.code} value={l.code} className="text-zinc-900 bg-white">
+                          {l.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={Boolean(activeChatRestriction)}
+                    onClick={() => {
+                      setScheduleMsgText(msgText);
+                      setScheduleMsgOpen(true);
+                    }}
+                    className={`px-2 py-1 rounded-lg font-semibold inline-flex items-center gap-1 shrink-0 disabled:opacity-40 ${
+                      resolvedTheme.isDark
+                        ? 'bg-white/10 text-white/85 hover:bg-white/15'
+                        : 'bg-black/5 dark:bg-white/10 text-zinc-700 dark:text-zinc-200'
+                    }`}
+                  >
+                    <CalendarClock className="w-3 h-3 text-pink-500" />
+                    <span>Schedule</span>
+                  </button>
+                </div>
+
+                {dictatingMsg && interimMsgSpeech && (
+                  <p className="text-[11px] px-2.5 py-1 rounded-lg bg-purple-600/15 text-purple-600 dark:text-purple-300 truncate">
+                    Listening: {interimMsgSpeech}
+                  </p>
+                )}
+
                 <form
                   onSubmit={(e) => {
                     e.preventDefault();
@@ -2036,12 +2816,18 @@ export function MessagesView({
                     if (!msgText.trim()) return;
                     void sendMessage({ kind: 'text', text: msgText.trim() });
                   }}
-                  className="flex items-center gap-1.5 sm:gap-2 min-w-0 w-full"
+                  className="flex items-center gap-1 sm:gap-2 min-w-0 w-full"
                 >
                   <label
                     title="Share photo, video, audio or document"
-                    className={`min-h-[42px] min-w-[40px] sm:min-w-[42px] shrink-0 rounded-xl flex items-center justify-center text-zinc-500 touch-manipulation ${
-                      activeChatRestriction ? 'opacity-40 pointer-events-none' : 'cursor-pointer hover:bg-zinc-100 dark:hover:bg-zinc-800'
+                    className={`min-h-[40px] min-w-[34px] sm:min-w-[40px] shrink-0 rounded-xl flex items-center justify-center touch-manipulation ${
+                      resolvedTheme.isDark ? 'text-white/75' : 'text-zinc-500'
+                    } ${
+                      activeChatRestriction
+                        ? 'opacity-40 pointer-events-none'
+                        : resolvedTheme.isDark
+                        ? 'cursor-pointer hover:bg-white/10'
+                        : 'cursor-pointer hover:bg-black/5 dark:hover:bg-white/10'
                     }`}
                   >
                     <Paperclip className="w-4 h-4" />
@@ -2061,8 +2847,12 @@ export function MessagesView({
                     disabled={Boolean(activeChatRestriction)}
                     onClick={toggleVoiceRecord}
                     aria-label={recording ? 'Stop voice recording' : 'Record voice message'}
-                    className={`min-h-[42px] min-w-[40px] px-2 sm:px-2.5 shrink-0 rounded-xl flex items-center justify-center gap-1.5 transition-colors disabled:opacity-40 touch-manipulation cursor-pointer ${
-                      recording ? 'bg-red-600 text-white' : 'hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-500'
+                    className={`min-h-[40px] min-w-[34px] sm:min-w-[40px] px-1.5 sm:px-2.5 shrink-0 rounded-xl flex items-center justify-center gap-1 transition-colors disabled:opacity-40 touch-manipulation cursor-pointer ${
+                      recording
+                        ? 'bg-red-600 text-white'
+                        : resolvedTheme.isDark
+                        ? 'hover:bg-white/10 text-white/75'
+                        : 'hover:bg-black/5 dark:hover:bg-white/10 text-zinc-500'
                     }`}
                   >
                     {recording ? (
@@ -2076,6 +2866,20 @@ export function MessagesView({
                       <Mic className="w-4 h-4" />
                     )}
                   </button>
+                  <button
+                    type="button"
+                    disabled={Boolean(activeChatRestriction)}
+                    onClick={() => setLocationModalOpen(true)}
+                    title="Share static or live location"
+                    aria-label="Share location"
+                    className={`min-h-[40px] min-w-[34px] sm:min-w-[40px] shrink-0 rounded-xl flex items-center justify-center transition-colors disabled:opacity-40 touch-manipulation cursor-pointer ${
+                      resolvedTheme.isDark
+                        ? 'hover:bg-white/10 text-white/75'
+                        : 'hover:bg-black/5 dark:hover:bg-white/10 text-zinc-500'
+                    }`}
+                  >
+                    <MapPin className="w-4 h-4" />
+                  </button>
                   <input
                     type="text"
                     value={msgText}
@@ -2087,18 +2891,19 @@ export function MessagesView({
                         : uploadingMedia
                         ? 'Uploading media...'
                         : pendingAttachment
-                        ? 'Add a caption (optional)...'
+                        ? 'Add caption...'
                         : recording
-                        ? 'Recording voice message...'
+                        ? 'Recording...'
                         : 'Message...'
                     }
-                    className="flex-1 min-w-0 w-full px-3 sm:px-4 py-2.5 rounded-xl bg-zinc-100 dark:bg-zinc-900 text-sm focus:outline-none focus:ring-2 focus:ring-purple-500 disabled:opacity-60"
+                    className={`flex-1 min-w-0 w-full px-3 sm:px-4 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-purple-500 disabled:opacity-60 ${resolvedTheme.inputClass}`}
                   />
                   <button
                     type="submit"
                     disabled={Boolean(activeChatRestriction) || (pendingAttachment?.status === 'uploading')}
                     aria-label="Send message"
-                    className="min-h-[42px] min-w-[42px] shrink-0 rounded-xl nexora-gradient text-white flex items-center justify-center hover:opacity-95 disabled:opacity-40 touch-manipulation cursor-pointer"
+                    style={resolvedAccent.outgoingGradientStyle}
+                    className={`min-h-[40px] min-w-[42px] shrink-0 ${resolvedTheme.sendButtonShapeClass} ${resolvedAccent.outgoingTextClass} flex items-center justify-center hover:opacity-95 disabled:opacity-40 touch-manipulation cursor-pointer shadow-sm`}
                   >
                     <Send className="w-4 h-4" />
                   </button>
@@ -2197,29 +3002,52 @@ export function MessagesView({
                 )}
               </button>
               {actionMsg.text && (
-                <button
-                  onClick={async () => {
-                    const target = actionMsg;
-                    setActionMsg(null);
-                    if (translatedMap[target.id]) {
-                      setTranslatedMap((prev) => {
-                        const copy = { ...prev };
-                        delete copy[target.id];
-                        return copy;
-                      });
-                      return;
-                    }
-                    try {
-                      const res = await callNexoraChatGpt({ mode: 'translate', prompt: target.text, language: 'English' });
-                      setTranslatedMap((prev) => ({ ...prev, [target.id]: res.text }));
-                    } catch (err) {
-                      showToast(err instanceof Error ? err.message : 'Translation failed.', 'error');
-                    }
-                  }}
-                  className="p-2.5 rounded-xl bg-zinc-100 dark:bg-zinc-900 hover:bg-zinc-200/70 dark:hover:bg-zinc-800 flex items-center gap-2"
-                >
-                  <Languages className="w-4 h-4 text-blue-500" /> {translatedMap[actionMsg.id] ? 'Original' : 'Translate'}
-                </button>
+                <div className="col-span-2 p-2 rounded-xl bg-zinc-100 dark:bg-zinc-900 flex items-center justify-between gap-2">
+                  <select
+                    value={translateLang}
+                    onChange={(e) => setTranslateLang(e.target.value)}
+                    aria-label="Translation target language"
+                    className="px-2 py-1 rounded-lg bg-white dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 text-xs font-semibold"
+                  >
+                    {TRANSLATE_LANGUAGES.map((lang) => (
+                      <option key={lang} value={lang}>{lang}</option>
+                    ))}
+                  </select>
+                  <button
+                    onClick={async () => {
+                      const target = actionMsg;
+                      setActionMsg(null);
+                      if (translatedMap[target.id]) {
+                        setTranslatedMap((prev) => {
+                          const copy = { ...prev };
+                          delete copy[target.id];
+                          return copy;
+                        });
+                        return;
+                      }
+                      try {
+                        const res = await callNexoraChatGpt({
+                          mode: 'translate',
+                          prompt: target.text,
+                          language: translateLang,
+                        });
+                        setTranslatedMap((prev) => ({ ...prev, [target.id]: res.text }));
+                      } catch (err) {
+                        const msg = err instanceof Error ? err.message : 'Translation failed.';
+                        const isKeyMissing = msg.toLowerCase().includes('api_key') || msg.toLowerCase().includes('configured');
+                        showToast(
+                          isKeyMissing
+                            ? 'AI translation is unavailable until OPENAI_API_KEY is configured on the server.'
+                            : msg,
+                          isKeyMissing ? 'info' : 'error'
+                        );
+                      }
+                    }}
+                    className="px-3 py-1.5 rounded-lg nexora-gradient text-white flex items-center gap-1.5 text-xs font-semibold"
+                  >
+                    <Languages className="w-3.5 h-3.5" /> {translatedMap[actionMsg.id] ? 'Show Original' : `Translate (${translateLang})`}
+                  </button>
+                </div>
               )}
               {actionMsg.senderUid === myUid && actionMsg.kind === 'text' && (
                 <button
@@ -2280,7 +3108,7 @@ export function MessagesView({
               {forwardingMsg.text || forwardingMsg.fileName || `[${forwardingMsg.kind}]`}
             </p>
             <div className="max-h-64 overflow-y-auto space-y-1.5">
-              {conversations.map((c) => {
+              {visibleConversations.map((c) => {
                 const d = getConvDisplay(c);
                 return (
                   <button
@@ -2293,6 +3121,7 @@ export function MessagesView({
                         mediaUrl: forwardingMsg.mediaUrl,
                         fileName: forwardingMsg.fileName,
                         durationSeconds: forwardingMsg.durationSeconds,
+                        locationData: forwardingMsg.locationData,
                         targetConv: c,
                         isForwarded: true,
                         forwardedFromName: senderName,
@@ -2311,6 +3140,127 @@ export function MessagesView({
                 );
               })}
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* Share Static or Live Location Modal */}
+      {locationModalOpen && activeConv && (
+        <div
+          onClick={() => setLocationModalOpen(false)}
+          className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md rounded-3xl bg-white dark:bg-[#131622] border border-zinc-200 dark:border-zinc-800 p-5 space-y-3.5"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="font-display font-bold text-base flex items-center gap-2">
+                <MapPin className="w-4 h-4 text-purple-600" />
+                Share Location in Chat
+              </h3>
+              <button
+                type="button"
+                onClick={() => setLocationModalOpen(false)}
+                className="p-1.5 rounded-lg hover:bg-zinc-100 dark:hover:bg-zinc-800"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <button
+              type="button"
+              disabled={capturingGps}
+              onClick={handleCaptureGpsLocation}
+              className="w-full py-2.5 px-3 rounded-xl nexora-gradient text-white text-xs font-semibold flex items-center justify-center gap-2 disabled:opacity-60"
+            >
+              <LocateFixed className={`w-4 h-4 ${capturingGps ? 'animate-spin' : ''}`} />
+              {capturingGps ? 'Detecting GPS coordinates...' : 'Use Current GPS Location'}
+            </button>
+
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label className="text-[11px] font-semibold text-zinc-500 block mb-1">Latitude</label>
+                <input
+                  type="text"
+                  value={locLat}
+                  onChange={(e) => setLocLat(e.target.value)}
+                  placeholder="27.7172"
+                  className="w-full px-3 py-2 rounded-xl bg-zinc-100 dark:bg-zinc-900 text-xs focus:outline-none"
+                />
+              </div>
+              <div>
+                <label className="text-[11px] font-semibold text-zinc-500 block mb-1">Longitude</label>
+                <input
+                  type="text"
+                  value={locLng}
+                  onChange={(e) => setLocLng(e.target.value)}
+                  placeholder="85.3240"
+                  className="w-full px-3 py-2 rounded-xl bg-zinc-100 dark:bg-zinc-900 text-xs focus:outline-none"
+                />
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              <input
+                type="text"
+                value={locLabel}
+                onChange={(e) => setLocLabel(e.target.value)}
+                maxLength={120}
+                placeholder="Place label (e.g. Meet at Main Gate)"
+                className="w-full px-3 py-2 rounded-xl bg-zinc-100 dark:bg-zinc-900 text-xs focus:outline-none"
+              />
+              <input
+                type="text"
+                value={locAddress}
+                onChange={(e) => setLocAddress(e.target.value)}
+                maxLength={160}
+                placeholder="Optional street / city address"
+                className="w-full px-3 py-2 rounded-xl bg-zinc-100 dark:bg-zinc-900 text-xs focus:outline-none"
+              />
+            </div>
+
+            <div className="p-3 rounded-2xl bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 space-y-2">
+              <label className="flex items-center justify-between gap-2 text-xs font-semibold cursor-pointer">
+                <span>Share Temporary Live Location</span>
+                <input
+                  type="checkbox"
+                  checked={locLiveMode}
+                  onChange={(e) => setLocLiveMode(e.target.checked)}
+                  className="accent-purple-600"
+                />
+              </label>
+              {locLiveMode && (
+                <div className="flex items-center gap-1.5">
+                  {[
+                    { m: 15, label: '15 min' },
+                    { m: 60, label: '1 hour' },
+                    { m: 240, label: '4 hours' },
+                  ].map((d) => (
+                    <button
+                      key={d.m}
+                      type="button"
+                      onClick={() => setLocLiveDuration(d.m)}
+                      className={`flex-1 py-1.5 rounded-lg text-[11px] font-semibold border ${
+                        locLiveDuration === d.m
+                          ? 'bg-purple-600 text-white border-purple-600'
+                          : 'bg-white dark:bg-zinc-950 border-zinc-200 dark:border-zinc-700 text-zinc-600 dark:text-zinc-300'
+                      }`}
+                    >
+                      {d.label}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => void handleSendLocationMessage()}
+              className="w-full py-2.5 rounded-xl nexora-gradient text-white text-xs font-semibold flex items-center justify-center gap-1.5"
+            >
+              <Send className="w-3.5 h-3.5" /> Send Location Pin
+            </button>
           </div>
         </div>
       )}
@@ -2632,41 +3582,205 @@ export function MessagesView({
               );
             })()}
 
-            {/* Chat Themes */}
-            <div className="space-y-2">
-              <p className="text-xs font-semibold text-zinc-500">Bubble Theme</p>
-              <div className="grid grid-cols-3 gap-2">
-                {Object.entries(CHAT_THEMES).map(([key, t]) => {
-                  const selected = (activeConv.theme || 'purple') === key;
-                  return (
-                    <button
-                      key={key}
-                      onClick={async () => {
-                        try {
-                          await updateDoc(doc(db, 'conversations', activeConv.id), {
-                            theme: key,
-                            updatedAt: serverTimestamp(),
-                          });
-                        } catch (err) {
-                          showToast(formatFirestoreError(err).message, 'error');
-                        }
-                      }}
-                      className={`p-2 rounded-xl border text-left flex items-center gap-2 text-xs ${
-                        selected ? 'border-purple-600 bg-purple-600/10 font-semibold' : 'border-zinc-200 dark:border-zinc-800'
-                      }`}
-                    >
-                      <span className={`w-4 h-4 rounded-md shrink-0 ${t.swatch}`} />
-                      <span className="truncate">{t.label.split(' ')[0]}</span>
-                    </button>
+            {/* Live Theme & Accent Studio (15 Themes + 10 Accents) */}
+            {(() => {
+              const pTheme = getResolvedChatTheme(previewThemeId);
+              const pAccent = getResolvedAccentColor(previewAccentId);
+              const applyPreviewToChat = async () => {
+                setSavingThemePrefs(true);
+                try {
+                  await updateDoc(doc(db, 'conversations', activeConv.id), {
+                    theme: previewThemeId,
+                    accentColor: previewAccentId,
+                    updatedAt: serverTimestamp(),
+                  });
+                  showToast(`${pTheme.name} (${pAccent.name}) applied to this chat.`, 'success');
+                } catch (err) {
+                  showToast(formatFirestoreError(err).message, 'error');
+                } finally {
+                  setSavingThemePrefs(false);
+                }
+              };
+              const saveAsMyDefault = async () => {
+                if (!myUid) return;
+                setSavingThemePrefs(true);
+                try {
+                  await setDoc(
+                    doc(db, 'users', myUid),
+                    {
+                      defaultChatTheme: previewThemeId,
+                      defaultAccentColor: previewAccentId,
+                      updatedAt: serverTimestamp(),
+                    },
+                    { merge: true }
                   );
-                })}
-              </div>
-            </div>
+                  showToast(`Saved ${pTheme.name} + ${pAccent.name} as your default.`, 'success');
+                } catch (err) {
+                  showToast(formatFirestoreError(err).message, 'error');
+                } finally {
+                  setSavingThemePrefs(false);
+                }
+              };
+              const resetChatTheme = async () => {
+                setSavingThemePrefs(true);
+                setPreviewThemeId('classic_minimal');
+                setPreviewAccentId('purple');
+                try {
+                  await updateDoc(doc(db, 'conversations', activeConv.id), {
+                    theme: 'classic_minimal',
+                    accentColor: 'purple',
+                    wallpaper: 'default',
+                    updatedAt: serverTimestamp(),
+                  });
+                  showToast('Conversation reset to Classic Minimal & Purple.', 'info');
+                } catch (err) {
+                  showToast(formatFirestoreError(err).message, 'error');
+                } finally {
+                  setSavingThemePrefs(false);
+                }
+              };
+
+              return (
+                <div className="space-y-4">
+                  {/* Live Interactive Preview Box */}
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between">
+                      <p className="text-xs font-semibold text-zinc-500">Live Preview</p>
+                      <span className="text-[11px] font-semibold text-purple-600 dark:text-purple-400">
+                        {pTheme.name} · {pAccent.name}
+                      </span>
+                    </div>
+                    <div className={`rounded-2xl overflow-hidden border border-zinc-200 dark:border-zinc-800 ${pTheme.shellClass} ${pTheme.fontClass}`}>
+                      <div className={`px-3 py-2 flex items-center justify-between ${pTheme.headerClass}`}>
+                        <span className={`text-xs font-semibold ${pTheme.headerTextClass}`}>{pTheme.name}</span>
+                        <span className={`text-[10px] ${pTheme.headerSubClass}`}>Active now</span>
+                      </div>
+                      <div className={`p-3 relative space-y-2 ${pTheme.canvasClass}`}>
+                        <div className="pointer-events-none absolute inset-0" style={pTheme.patternStyle} />
+                        <div className="relative z-[1] space-y-1.5">
+                          <div className={`max-w-[78%] px-3 py-1.5 text-xs ${pTheme.incomingBubbleClass}`}>
+                            Hey! Check out this theme preview.
+                          </div>
+                          <div className="flex justify-end">
+                            <div
+                              style={pAccent.outgoingGradientStyle}
+                              className={`max-w-[78%] px-3 py-1.5 text-xs ${pTheme.outgoingBubbleBaseClass} ${pAccent.outgoingTextClass}`}
+                            >
+                              Looks crisp &amp; custom!
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                      <div className={`px-2.5 py-1.5 flex items-center gap-1.5 ${pTheme.composerWrapClass}`}>
+                        <div className={`flex-1 px-2.5 py-1 text-[10px] opacity-75 ${pTheme.inputClass}`}>Message...</div>
+                        <div
+                          style={pAccent.outgoingGradientStyle}
+                          className={`px-2.5 py-1 text-[10px] font-semibold ${pTheme.sendButtonShapeClass} ${pAccent.outgoingTextClass}`}
+                        >
+                          Send
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-3 gap-1.5">
+                      <button
+                        type="button"
+                        disabled={savingThemePrefs}
+                        onClick={() => void applyPreviewToChat()}
+                        className="py-2 px-2 rounded-xl nexora-gradient text-white text-[11px] font-semibold disabled:opacity-50"
+                      >
+                        Apply Theme
+                      </button>
+                      <button
+                        type="button"
+                        disabled={savingThemePrefs}
+                        onClick={() => void saveAsMyDefault()}
+                        className="py-2 px-2 rounded-xl bg-zinc-100 dark:bg-zinc-900 hover:bg-zinc-200 dark:hover:bg-zinc-800 text-[11px] font-semibold disabled:opacity-50"
+                      >
+                        Save Default
+                      </button>
+                      <button
+                        type="button"
+                        disabled={savingThemePrefs}
+                        onClick={() => void resetChatTheme()}
+                        className="py-2 px-2 rounded-xl border border-zinc-200 dark:border-zinc-700 text-[11px] font-semibold hover:bg-zinc-50 dark:hover:bg-zinc-900 disabled:opacity-50"
+                      >
+                        Reset
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* 15 Distinct Chat Themes */}
+                  <div className="space-y-2">
+                    <p className="text-xs font-semibold text-zinc-500">15 Message Themes (Tap to Preview)</p>
+                    <div className="grid grid-cols-3 gap-2">
+                      {CHAT_THEME_LIST.map((t) => {
+                        const isPreviewing = previewThemeId === t.id;
+                        const isSaved = resolvedTheme.id === t.id;
+                        return (
+                          <button
+                            key={t.id}
+                            type="button"
+                            onClick={() => setPreviewThemeId(t.id)}
+                            title={t.subtitle}
+                            className={`p-2 rounded-xl border text-left space-y-1 transition-all ${
+                              isPreviewing
+                                ? 'border-purple-600 ring-2 ring-purple-500/40 bg-purple-600/10'
+                                : 'border-zinc-200 dark:border-zinc-800 hover:border-zinc-300 dark:hover:border-zinc-700'
+                            }`}
+                          >
+                            <div
+                              className="h-7 rounded-lg border border-black/10 dark:border-white/10 flex items-end justify-between p-1"
+                              style={{ background: t.previewGradient }}
+                            >
+                              {isSaved && (
+                                <span className="text-[8px] font-bold px-1 py-0.2 rounded bg-black/55 text-white">
+                                  Active
+                                </span>
+                              )}
+                            </div>
+                            <p className="text-[11px] font-semibold truncate">{t.name}</p>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* 10 Separate Accent Colors */}
+                  <div className="space-y-2">
+                    <p className="text-xs font-semibold text-zinc-500">10 Accent Colors (Independent from Theme)</p>
+                    <div className="grid grid-cols-5 gap-1.5">
+                      {ACCENT_COLOR_LIST.map((ac) => {
+                        const selected = previewAccentId === ac.id;
+                        return (
+                          <button
+                            key={ac.id}
+                            type="button"
+                            onClick={() => setPreviewAccentId(ac.id)}
+                            className={`p-1.5 rounded-xl border flex flex-col items-center gap-1 transition-all ${
+                              selected
+                                ? 'border-purple-600 ring-2 ring-purple-500/40 bg-purple-600/10'
+                                : 'border-zinc-200 dark:border-zinc-800'
+                            }`}
+                          >
+                            <span
+                              className="w-6 h-6 rounded-full shadow-xs"
+                              style={ac.swatchStyle}
+                            />
+                            <span className="text-[10px] font-medium truncate max-w-full">{ac.name}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </div>
+              );
+            })()}
 
             {/* Chat Wallpapers */}
             <div className="space-y-2">
               <div className="flex items-center justify-between">
-                <p className="text-xs font-semibold text-zinc-500">Chat Wallpaper</p>
+                <p className="text-xs font-semibold text-zinc-500">Background Wallpaper Overlay</p>
                 <label className="text-xs font-semibold text-purple-600 dark:text-purple-400 cursor-pointer hover:underline">
                   Upload Photo
                   <input
@@ -2708,7 +3822,44 @@ export function MessagesView({
               </div>
             </div>
 
-            {/* Mute, Archive & Clear Conversation Actions */}
+            {/* Assign Conversation to Folders (#6) */}
+            {chatFolders.length > 0 && (
+              <div className="space-y-2 pt-2 border-t border-zinc-200 dark:border-zinc-800">
+                <div className="flex items-center justify-between">
+                  <p className="text-xs font-semibold text-zinc-500">Chat Folders</p>
+                  <button
+                    type="button"
+                    onClick={() => setFoldersModalOpen(true)}
+                    className="text-[11px] font-semibold text-purple-600 dark:text-purple-400 hover:underline"
+                  >
+                    Manage
+                  </button>
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {chatFolders.map((f) => {
+                    const included = f.data.conversationIds.includes(activeConv.id);
+                    return (
+                      <button
+                        key={f.id}
+                        type="button"
+                        onClick={() => void handleToggleConvInFolder(f, activeConv.id)}
+                        className={`px-2.5 py-1.5 rounded-xl text-[11px] font-semibold border inline-flex items-center gap-1.5 ${
+                          included
+                            ? 'bg-purple-600/15 border-purple-500 text-purple-700 dark:text-purple-300'
+                            : 'bg-zinc-100 dark:bg-zinc-900 border-zinc-200 dark:border-zinc-800 text-zinc-600 dark:text-zinc-400'
+                        }`}
+                      >
+                        <span className={`w-2 h-2 rounded-full ${FOLDER_DOT_CLASSES[f.data.color] || 'bg-purple-500'}`} />
+                        {f.data.name}
+                        {included && <Check className="w-3 h-3" />}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {/* Mute, Archive, Clear & Delete Conversation Actions */}
             <div className="space-y-2 pt-2 border-t border-zinc-200 dark:border-zinc-800">
               <div className="grid grid-cols-2 gap-2">
                 <button
@@ -2772,6 +3923,49 @@ export function MessagesView({
                   className="w-full p-2.5 rounded-xl border border-zinc-200 dark:border-zinc-800 hover:border-red-300 text-xs font-semibold text-zinc-600 dark:text-zinc-300 hover:text-red-600 flex items-center justify-center gap-2"
                 >
                   <Eraser className="w-4 h-4" /> Clear Conversation
+                </button>
+              )}
+
+              {confirmDeleteConv ? (
+                <div className="p-3 rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 space-y-2 text-xs">
+                  <p className="text-red-700 dark:text-red-300 font-semibold">
+                    Delete this conversation?
+                  </p>
+                  <div className="flex flex-wrap gap-1.5">
+                    <button
+                      type="button"
+                      disabled={deletingConv}
+                      onClick={() => void handleHideConversationForMe()}
+                      className="flex-1 px-2.5 py-1.5 rounded-lg bg-zinc-900 dark:bg-white text-white dark:text-zinc-950 font-semibold disabled:opacity-50"
+                    >
+                      {deletingConv ? 'Removing…' : 'Remove for Me'}
+                    </button>
+                    {activeConv.createdBy === myUid && (
+                      <button
+                        type="button"
+                        disabled={deletingConv}
+                        onClick={() => void handleDeleteConversationPermanently()}
+                        className="flex-1 px-2.5 py-1.5 rounded-lg bg-red-600 text-white font-semibold disabled:opacity-50"
+                      >
+                        Delete Everyone
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDeleteConv(false)}
+                      className="px-2.5 py-1.5 rounded-lg bg-white dark:bg-zinc-800 text-zinc-600 dark:text-zinc-300 font-semibold"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setConfirmDeleteConv(true)}
+                  className="w-full p-2.5 rounded-xl bg-red-50 dark:bg-red-950/30 hover:bg-red-100 dark:hover:bg-red-950/60 text-xs font-semibold text-red-600 dark:text-red-400 flex items-center justify-center gap-2"
+                >
+                  <Trash2 className="w-4 h-4" /> Delete Conversation
                 </button>
               )}
             </div>
@@ -2892,6 +4086,205 @@ export function MessagesView({
             onClick={(e) => e.stopPropagation()}
             className="max-w-full max-h-[90vh] object-contain rounded-xl"
           />
+        </div>
+      )}
+
+      {/* Manage Chat Folders Modal (#6) */}
+      {foldersModalOpen && (
+        <div
+          onClick={() => setFoldersModalOpen(false)}
+          className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md rounded-3xl bg-white dark:bg-[#131622] border border-zinc-200 dark:border-zinc-800 p-5 space-y-4 max-h-[85vh] overflow-y-auto"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="font-display font-bold text-base flex items-center gap-2">
+                <Folder className="w-4 h-4 text-purple-600" /> Manage Chat Folders
+              </h3>
+              <button onClick={() => setFoldersModalOpen(false)} className="p-1.5 rounded-lg hover:bg-zinc-100 dark:hover:bg-zinc-800">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="space-y-2 p-3 rounded-2xl bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800">
+              <p className="text-xs font-semibold text-zinc-500">Create Folder</p>
+              <div className="flex items-center gap-2">
+                <input
+                  type="text"
+                  value={newFolderName}
+                  onChange={(e) => setNewFolderName(e.target.value)}
+                  maxLength={40}
+                  placeholder="Personal, Work, Family..."
+                  className="flex-1 min-w-0 px-3 py-2 rounded-xl bg-white dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 text-xs focus:outline-none"
+                />
+                <button
+                  type="button"
+                  disabled={savingFolder || !newFolderName.trim()}
+                  onClick={() => void handleCreateChatFolder()}
+                  className="px-3 py-2 rounded-xl nexora-gradient text-white text-xs font-semibold disabled:opacity-50 shrink-0"
+                >
+                  Create
+                </button>
+              </div>
+              <div className="flex items-center gap-2 pt-1">
+                {(['purple', 'pink', 'orange', 'blue', 'emerald'] as const).map((col) => (
+                  <button
+                    key={col}
+                    type="button"
+                    onClick={() => setNewFolderColor(col)}
+                    className={`w-6 h-6 rounded-full ${FOLDER_DOT_CLASSES[col]} ${
+                      newFolderColor === col ? 'ring-2 ring-offset-2 ring-zinc-900 dark:ring-white' : 'opacity-70'
+                    }`}
+                    aria-label={`Select ${col} color`}
+                  />
+                ))}
+              </div>
+            </div>
+
+            {chatFolders.length === 0 ? (
+              <p className="text-xs text-zinc-500 text-center py-6">No custom folders yet. Create one above to organize chats.</p>
+            ) : (
+              <div className="space-y-3">
+                {chatFolders.map((folder) => (
+                  <div
+                    key={folder.id}
+                    className="p-3 rounded-2xl border border-zinc-200 dark:border-zinc-800 space-y-2.5"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      {editingFolderId === folder.id ? (
+                        <div className="flex items-center gap-1.5 flex-1">
+                          <input
+                            type="text"
+                            value={editingFolderName}
+                            onChange={(e) => setEditingFolderName(e.target.value)}
+                            maxLength={40}
+                            className="flex-1 min-w-0 px-2.5 py-1 rounded-lg bg-zinc-100 dark:bg-zinc-900 text-xs"
+                          />
+                          <button
+                            type="button"
+                            disabled={savingFolder}
+                            onClick={() => void handleRenameChatFolder(folder)}
+                            className="px-2.5 py-1 rounded-lg nexora-gradient text-white text-[11px] font-semibold"
+                          >
+                            Save
+                          </button>
+                        </div>
+                      ) : (
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span className={`w-2.5 h-2.5 rounded-full shrink-0 ${FOLDER_DOT_CLASSES[folder.data.color] || 'bg-purple-500'}`} />
+                          <span className="text-sm font-semibold truncate">{folder.data.name}</span>
+                          <span className="text-[11px] text-zinc-500">({folder.data.conversationIds.length})</span>
+                        </div>
+                      )}
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingFolderId(folder.id);
+                            setEditingFolderName(folder.data.name);
+                          }}
+                          className="p-1.5 rounded-lg hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-500"
+                          title="Rename folder"
+                        >
+                          <Pencil className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          disabled={savingFolder}
+                          onClick={() => void handleDeleteChatFolder(folder.id)}
+                          className="p-1.5 rounded-lg hover:bg-red-500/10 text-red-500"
+                          title="Delete folder"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="max-h-32 overflow-y-auto space-y-1">
+                      {visibleConversations.slice(0, 25).map((conv) => {
+                        const d = getConvDisplay(conv);
+                        const checked = folder.data.conversationIds.includes(conv.id);
+                        return (
+                          <label
+                            key={conv.id}
+                            className="flex items-center justify-between gap-2 px-2 py-1 rounded-lg hover:bg-zinc-50 dark:hover:bg-zinc-900 text-xs cursor-pointer"
+                          >
+                            <span className="truncate">{d.name}</span>
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() => void handleToggleConvInFolder(folder, conv.id)}
+                              className="accent-purple-600"
+                            />
+                          </label>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Schedule Message Modal (#5) */}
+      {scheduleMsgOpen && activeConv && (
+        <div
+          onClick={() => setScheduleMsgOpen(false)}
+          className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md rounded-3xl bg-white dark:bg-[#131622] border border-zinc-200 dark:border-zinc-800 p-5 space-y-3.5"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="font-display font-bold text-base flex items-center gap-2">
+                <CalendarClock className="w-4 h-4 text-purple-600" /> Schedule Message
+              </h3>
+              <button onClick={() => setScheduleMsgOpen(false)} className="p-1.5 rounded-lg hover:bg-zinc-100 dark:hover:bg-zinc-800">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-xs text-zinc-500">
+              Deliver automatically to <span className="font-semibold text-zinc-800 dark:text-zinc-200">{getConvDisplay(activeConv).name}</span>
+            </p>
+            <textarea
+              value={scheduleMsgText}
+              onChange={(e) => setScheduleMsgText(e.target.value.slice(0, 2000))}
+              rows={3}
+              placeholder="Write your scheduled message..."
+              className="w-full p-3 rounded-2xl bg-zinc-100 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-sm focus:outline-none focus:ring-2 focus:ring-purple-500 resize-none"
+            />
+            <div>
+              <label className="text-xs font-semibold text-zinc-500 block mb-1">Send Date &amp; Time</label>
+              <input
+                type="datetime-local"
+                value={scheduleMsgAt}
+                onChange={(e) => setScheduleMsgAt(e.target.value)}
+                className="w-full px-3 py-2 rounded-xl bg-zinc-100 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-xs focus:outline-none"
+              />
+            </div>
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setScheduleMsgOpen(false)}
+                className="px-4 py-2 rounded-xl text-xs font-semibold text-zinc-500"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={savingScheduleMsg || !scheduleMsgText.trim()}
+                onClick={() => void handleSaveScheduledMessage()}
+                className="px-4 py-2 rounded-xl nexora-gradient text-white text-xs font-semibold disabled:opacity-50"
+              >
+                {savingScheduleMsg ? 'Scheduling...' : 'Schedule Message'}
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

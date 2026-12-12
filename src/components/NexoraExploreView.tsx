@@ -12,19 +12,20 @@ import {
   Heart,
   Loader2,
   Lock,
-  MapPin,
   MessageCircle,
   MessageSquare,
   Newspaper,
   Orbit,
   Play,
   Search,
+  SlidersHorizontal,
   Sparkles,
   Trophy,
   UserCheck,
   UserPlus,
   Users,
   X,
+  Clock,
 } from 'lucide-react';
 import {
   collection,
@@ -125,9 +126,24 @@ export function NexoraExploreView({
   const [globalInitialTab, setGlobalInitialTab] = useState<GlobalTabId>('weather');
   const [qText, setQText] = useState('');
   const [postSort, setPostSort] = useState<'trending' | 'newest'>('trending');
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [dateRange, setDateRange] = useState<'all' | '24h' | '7d' | '30d'>('all');
+  const [mediaFilter, setMediaFilter] = useState<'all' | 'photo' | 'video_reel' | 'text'>('all');
+  const [locationFilter, setLocationFilter] = useState('');
+  const [verifiedOnly, setVerifiedOnly] = useState(false);
+  const [recentSearches, setRecentSearches] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem('nexora_recent_searches');
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed.filter((x) => typeof x === 'string').slice(0, 6) : [];
+    } catch {
+      return [];
+    }
+  });
 
   const [posts, setPosts] = useState<PostDoc[]>([]);
   const [postsLoading, setPostsLoading] = useState(true);
+  const [postsVisibleCount, setPostsVisibleCount] = useState(12);
   const [communities, setCommunities] = useState<CommunityDoc[]>([]);
   const [joinedCommunityIds, setJoinedCommunityIds] = useState<Set<string>>(new Set());
   const [joiningCommunityId, setJoiningCommunityId] = useState<string | null>(null);
@@ -182,6 +198,8 @@ export function NexoraExploreView({
     return unsub;
   }, [myUid]);
 
+  const communityIdsKey = communities.map((c) => `${c.id}:${c.creatorUid}`).join(',');
+
   // Resolve existing community memberships so Join does not overwrite an already-joined member doc
   useEffect(() => {
     if (!myUid || communities.length === 0) return;
@@ -207,7 +225,8 @@ export function NexoraExploreView({
     return () => {
       cancelled = true;
     };
-  }, [communities, myUid]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [communityIdsKey, myUid]);
 
   // Live Football Sports Hub preview from real ESPN proxy
   useEffect(() => {
@@ -240,11 +259,49 @@ export function NexoraExploreView({
   );
 
   const term = qText.trim().toLowerCase();
+  const locTerm = locationFilter.trim().toLowerCase();
+  const cutoffMs = useMemo(() => {
+    if (dateRange === '24h') return Date.now() - 86_400_000;
+    if (dateRange === '7d') return Date.now() - 7 * 86_400_000;
+    if (dateRange === '30d') return Date.now() - 30 * 86_400_000;
+    return 0;
+  }, [dateRange]);
+
+  const activeFiltersCount =
+    (dateRange !== 'all' ? 1 : 0) +
+    (mediaFilter !== 'all' ? 1 : 0) +
+    (locTerm ? 1 : 0) +
+    (verifiedOnly ? 1 : 0);
+
+  const saveRecentSearch = (rawQuery: string) => {
+    const clean = rawQuery.trim();
+    if (clean.length < 2) return;
+    setRecentSearches((prev) => {
+      const next = [clean, ...prev.filter((x) => x.toLowerCase() !== clean.toLowerCase())].slice(0, 6);
+      try {
+        localStorage.setItem('nexora_recent_searches', JSON.stringify(next));
+      } catch {
+        // ignore storage quota errors
+      }
+      return next;
+    });
+  };
+
+  const clearRecentSearches = () => {
+    setRecentSearches([]);
+    try {
+      localStorage.removeItem('nexora_recent_searches');
+    } catch {
+      // ignore
+    }
+  };
 
   // Friend suggestions sorted by mutual friends count
   const friendSuggestions = useMemo(() => {
     return profilesList
       .filter((p) => p.uid !== myUid && getFriendshipStatus(p.uid) === 'NONE')
+      .filter((p) => !verifiedOnly || p.isVerified)
+      .filter((p) => !locTerm || (p.location || '').toLowerCase().includes(locTerm) || (p.hometown || '').toLowerCase().includes(locTerm))
       .filter(
         (p) =>
           !term ||
@@ -253,12 +310,14 @@ export function NexoraExploreView({
           (p.location || '').toLowerCase().includes(term)
       )
       .sort((a, b) => getMutualFriendUids(b.uid).length - getMutualFriendUids(a.uid).length);
-  }, [getFriendshipStatus, getMutualFriendUids, myUid, profilesList, term]);
+  }, [getFriendshipStatus, getMutualFriendUids, locTerm, myUid, profilesList, term, verifiedOnly]);
 
   // Search People across all real members
   const matchedPeople = useMemo(() => {
     return profilesList
       .filter((p) => p.uid !== myUid)
+      .filter((p) => !verifiedOnly || p.isVerified)
+      .filter((p) => !locTerm || (p.location || '').toLowerCase().includes(locTerm) || (p.hometown || '').toLowerCase().includes(locTerm))
       .filter(
         (p) =>
           !term ||
@@ -268,7 +327,7 @@ export function NexoraExploreView({
           (p.location || '').toLowerCase().includes(term) ||
           (p.interests || []).some((it) => it.toLowerCase().includes(term))
       );
-  }, [myUid, profilesList, term]);
+  }, [locTerm, myUid, profilesList, term, verifiedOnly]);
 
   // Creator stats computed from real posts + verified status
   const creatorStatsByUid = useMemo(() => {
@@ -285,6 +344,8 @@ export function NexoraExploreView({
   const discoverCreators = useMemo(() => {
     return profilesList
       .filter((p) => p.uid !== myUid)
+      .filter((p) => !verifiedOnly || p.isVerified)
+      .filter((p) => !locTerm || (p.location || '').toLowerCase().includes(locTerm) || (p.hometown || '').toLowerCase().includes(locTerm))
       .filter((p) => {
         const stats = creatorStatsByUid.get(p.uid);
         return p.isVerified || (stats?.postsCount || 0) > 0 || (p.friendsCount || 0) > 0;
@@ -309,13 +370,25 @@ export function NexoraExploreView({
           (b.friendsCount || 0);
         return bScore - aScore;
       });
-  }, [creatorStatsByUid, myUid, profilesList, term]);
+  }, [creatorStatsByUid, locTerm, myUid, profilesList, term, verifiedOnly]);
 
-  // Matched public posts (Trending + Newest)
+  // Matched public posts (Trending + Newest + Advanced Filters)
   const matchedPosts = useMemo(() => {
     const filtered = posts.filter((p) => {
-      if (!term) return true;
       const author = profilesMap[p.authorUid];
+      if (verifiedOnly && !author?.isVerified) return false;
+      if (cutoffMs > 0) {
+        const ms = getCreatedMs(p.createdAt);
+        if (ms > 0 && ms < cutoffMs) return false;
+      }
+      if (mediaFilter === 'photo' && p.kind !== 'photo') return false;
+      if (mediaFilter === 'video_reel' && p.kind !== 'video' && p.kind !== 'reel') return false;
+      if (mediaFilter === 'text' && p.kind !== 'text') return false;
+      if (locTerm) {
+        const postLoc = `${p.location || ''} ${author?.location || ''}`.toLowerCase();
+        if (!postLoc.includes(locTerm)) return false;
+      }
+      if (!term) return true;
       return (
         p.caption.toLowerCase().includes(term) ||
         (p.location || '').toLowerCase().includes(term) ||
@@ -331,7 +404,7 @@ export function NexoraExploreView({
       const diff = getEngagementScore(b) - getEngagementScore(a);
       return diff !== 0 ? diff : getCreatedMs(b.createdAt) - getCreatedMs(a.createdAt);
     });
-  }, [postSort, posts, profilesMap, term]);
+  }, [cutoffMs, locTerm, mediaFilter, postSort, posts, profilesMap, term, verifiedOnly]);
 
   // Trending Reels & Video content
   const trendingReels = useMemo(() => {
@@ -342,16 +415,8 @@ export function NexoraExploreView({
 
   // Fresh text/photo posts for Discover New Content
   const newestDiscoverPosts = useMemo(() => {
-    return [...posts]
-      .filter((p) => {
-        if (!term) return true;
-        return (
-          p.caption.toLowerCase().includes(term) ||
-          (p.hashtags || []).some((h) => h.toLowerCase().includes(term))
-        );
-      })
-      .sort((a, b) => getCreatedMs(b.createdAt) - getCreatedMs(a.createdAt));
-  }, [posts, term]);
+    return [...matchedPosts].sort((a, b) => getCreatedMs(b.createdAt) - getCreatedMs(a.createdAt));
+  }, [matchedPosts]);
 
   // Popular Hashtags derived live from public posts
   const topHashtags = useMemo(() => {
@@ -372,12 +437,35 @@ export function NexoraExploreView({
   const matchedCommunities = useMemo(() => {
     return communities.filter(
       (c) =>
-        !term ||
-        c.name.toLowerCase().includes(term) ||
-        c.description.toLowerCase().includes(term) ||
-        c.category.toLowerCase().includes(term)
+        (!term ||
+          c.name.toLowerCase().includes(term) ||
+          c.description.toLowerCase().includes(term) ||
+          c.category.toLowerCase().includes(term)) &&
+        (!locTerm || c.description.toLowerCase().includes(locTerm) || c.name.toLowerCase().includes(locTerm))
     );
-  }, [communities, term]);
+  }, [communities, locTerm, term]);
+
+  // World Discovery Regional Hubs computed from real profiles & posts
+  const worldRegions = useMemo(() => {
+    const defs = [
+      { id: 'nepal', label: 'Nepal & Himalayas', queryTerm: 'nepal', keywords: ['nepal', 'kathmandu', 'pokhara', 'achham', 'lalitpur'] },
+      { id: 'south_asia', label: 'South Asia', queryTerm: 'india', keywords: ['india', 'delhi', 'mumbai', 'bangalore', 'dhaka', 'colombo'] },
+      { id: 'americas', label: 'Americas', queryTerm: 'usa', keywords: ['usa', 'united states', 'canada', 'new york', 'california', 'brazil'] },
+      { id: 'europe', label: 'Europe', queryTerm: 'europe', keywords: ['uk', 'london', 'germany', 'france', 'europe', 'spain'] },
+      { id: 'east_asia', label: 'East Asia & Pacific', queryTerm: 'japan', keywords: ['japan', 'tokyo', 'korea', 'seoul', 'singapore', 'australia'] },
+    ];
+    return defs.map((reg) => {
+      const members = profilesList.filter((p) => {
+        const loc = `${p.location || ''} ${p.hometown || ''}`.toLowerCase();
+        return reg.keywords.some((kw) => loc.includes(kw));
+      }).length;
+      const regionPosts = posts.filter((p) => {
+        const loc = `${p.location || ''} ${profilesMap[p.authorUid]?.location || ''}`.toLowerCase();
+        return reg.keywords.some((kw) => loc.includes(kw));
+      }).length;
+      return { ...reg, members, regionPosts };
+    });
+  }, [posts, profilesList, profilesMap]);
 
   // Matched Sports Fixtures
   const matchedSports = useMemo(() => {
@@ -589,25 +677,162 @@ export function NexoraExploreView({
         </div>
       </div>
 
-      {/* Unified Search Input */}
-      <div className="relative">
-        <Search className="w-4 h-4 text-zinc-400 absolute left-4 top-1/2 -translate-y-1/2" />
-        <input
-          type="text"
-          value={qText}
-          onChange={(e) => setQText(e.target.value)}
-          placeholder="Search people, friends, posts, reels, #hashtags, communities, sports…"
-          className="w-full pl-11 pr-10 py-3 rounded-2xl bg-white dark:bg-[#131622] border border-zinc-200 dark:border-zinc-800 text-sm text-zinc-900 dark:text-white placeholder:text-zinc-400 focus:outline-none focus:ring-2 focus:ring-purple-500"
-        />
-        {qText && (
+      {/* Unified Search Input + Advanced Search Controls */}
+      <div className="space-y-2.5">
+        <div className="flex items-center gap-2">
+          <div className="relative flex-1 min-w-0">
+            <Search className="w-4 h-4 text-zinc-400 absolute left-4 top-1/2 -translate-y-1/2" />
+            <input
+              type="text"
+              value={qText}
+              onChange={(e) => setQText(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') saveRecentSearch(qText);
+              }}
+              placeholder="Search people, friends, posts, reels, #hashtags, communities, sports…"
+              className="w-full pl-11 pr-10 py-3 rounded-2xl bg-white dark:bg-[#131622] border border-zinc-200 dark:border-zinc-800 text-sm text-zinc-900 dark:text-white placeholder:text-zinc-400 focus:outline-none focus:ring-2 focus:ring-purple-500"
+            />
+            {qText && (
+              <button
+                type="button"
+                onClick={() => setQText('')}
+                aria-label="Clear search"
+                className="absolute right-3 top-1/2 -translate-y-1/2 min-h-[32px] min-w-[32px] flex items-center justify-center rounded-lg text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            )}
+          </div>
           <button
             type="button"
-            onClick={() => setQText('')}
-            aria-label="Clear search"
-            className="absolute right-3 top-1/2 -translate-y-1/2 min-h-[32px] min-w-[32px] flex items-center justify-center rounded-lg text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200 cursor-pointer"
+            onClick={() => setAdvancedOpen((v) => !v)}
+            className={`min-h-[46px] px-3.5 rounded-2xl border text-xs font-semibold inline-flex items-center gap-1.5 shrink-0 cursor-pointer transition-colors ${
+              advancedOpen || activeFiltersCount > 0
+                ? 'border-purple-600 bg-purple-600/10 text-purple-700 dark:text-pink-300'
+                : 'border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#131622] text-zinc-700 dark:text-zinc-200'
+            }`}
           >
-            <X className="w-4 h-4" />
+            <SlidersHorizontal className="w-4 h-4" />
+            <span className="hidden sm:inline">Filters</span>
+            {activeFiltersCount > 0 && (
+              <span className="px-1.5 py-0.5 rounded-md bg-purple-600 text-white font-mono text-[10px]">
+                {activeFiltersCount}
+              </span>
+            )}
           </button>
+        </div>
+
+        {recentSearches.length > 0 && (
+          <div className="flex items-center gap-1.5 flex-wrap text-xs">
+            <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-zinc-400 mr-1">
+              <Clock className="w-3 h-3" /> Recent:
+            </span>
+            {recentSearches.map((item) => (
+              <button
+                key={item}
+                type="button"
+                onClick={() => setQText(item)}
+                className="px-2.5 py-1 rounded-xl bg-white dark:bg-[#131622] border border-zinc-200 dark:border-zinc-800 text-[11px] font-medium text-zinc-700 dark:text-zinc-300 hover:border-purple-500 cursor-pointer"
+              >
+                {item}
+              </button>
+            ))}
+            <button
+              type="button"
+              onClick={clearRecentSearches}
+              className="text-[11px] text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200 ml-1 cursor-pointer"
+            >
+              Clear
+            </button>
+          </div>
+        )}
+
+        {advancedOpen && (
+          <div className="rounded-2xl bg-white dark:bg-[#131622] border border-zinc-200 dark:border-zinc-800 p-4 space-y-3 text-xs">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+              <label className="block">
+                <span className="text-[11px] font-semibold text-zinc-500">Time Range</span>
+                <select
+                  value={dateRange}
+                  onChange={(e) => setDateRange(e.target.value as typeof dateRange)}
+                  className="mt-1 w-full px-3 py-2 rounded-xl bg-zinc-100 dark:bg-zinc-900 font-semibold"
+                >
+                  <option value="all">Any Time</option>
+                  <option value="24h">Last 24 Hours</option>
+                  <option value="7d">Last 7 Days</option>
+                  <option value="30d">Last 30 Days</option>
+                </select>
+              </label>
+
+              <label className="block">
+                <span className="text-[11px] font-semibold text-zinc-500">Media Format</span>
+                <select
+                  value={mediaFilter}
+                  onChange={(e) => setMediaFilter(e.target.value as typeof mediaFilter)}
+                  className="mt-1 w-full px-3 py-2 rounded-xl bg-zinc-100 dark:bg-zinc-900 font-semibold"
+                >
+                  <option value="all">All Formats</option>
+                  <option value="photo">Photos Only</option>
+                  <option value="video_reel">Videos &amp; Reels</option>
+                  <option value="text">Text Posts</option>
+                </select>
+              </label>
+
+              <label className="block">
+                <span className="text-[11px] font-semibold text-zinc-500">Location / Country</span>
+                <input
+                  value={locationFilter}
+                  onChange={(e) => setLocationFilter(e.target.value)}
+                  placeholder="e.g. Nepal, Tokyo, USA"
+                  className="mt-1 w-full px-3 py-2 rounded-xl bg-zinc-100 dark:bg-zinc-900 focus:outline-none"
+                />
+              </label>
+
+              <div className="flex flex-col justify-between gap-2">
+                <label className="flex items-center gap-2 cursor-pointer pt-5">
+                  <input
+                    type="checkbox"
+                    checked={verifiedOnly}
+                    onChange={(e) => setVerifiedOnly(e.target.checked)}
+                    className="w-4 h-4 accent-purple-600"
+                  />
+                  <span className="font-semibold text-zinc-700 dark:text-zinc-200">Verified Creators Only</span>
+                </label>
+                {activeFiltersCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDateRange('all');
+                      setMediaFilter('all');
+                      setLocationFilter('');
+                      setVerifiedOnly(false);
+                    }}
+                    className="text-left text-[11px] font-semibold text-pink-600 hover:underline cursor-pointer"
+                  >
+                    Reset all filters
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="flex items-center gap-1.5 flex-wrap pt-1 border-t border-zinc-100 dark:border-zinc-800">
+              <span className="text-[11px] text-zinc-500 mr-1">Quick Regions:</span>
+              {['', 'Nepal', 'India', 'USA', 'UK', 'Japan'].map((region) => (
+                <button
+                  key={region || 'all'}
+                  type="button"
+                  onClick={() => setLocationFilter(region)}
+                  className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold cursor-pointer ${
+                    locationFilter.toLowerCase() === region.toLowerCase()
+                      ? 'bg-purple-600 text-white'
+                      : 'bg-zinc-100 dark:bg-zinc-900 text-zinc-600 dark:text-zinc-300'
+                  }`}
+                >
+                  {region || 'Global'}
+                </button>
+              ))}
+            </div>
+          </div>
         )}
       </div>
 
@@ -755,7 +980,7 @@ export function NexoraExploreView({
             </div>
           ) : (
             <div className="space-y-4">
-              {matchedPosts.map((p) => (
+              {matchedPosts.slice(0, postsVisibleCount).map((p) => (
                 <PostCard
                   key={p.id}
                   post={p}
@@ -763,6 +988,17 @@ export function NexoraExploreView({
                   onShareToMessage={onSharePostToMessage}
                 />
               ))}
+              {matchedPosts.length > postsVisibleCount && (
+                <div className="flex justify-center pt-1">
+                  <button
+                    type="button"
+                    onClick={() => setPostsVisibleCount((c) => c + 12)}
+                    className="px-5 py-2 rounded-xl bg-white dark:bg-[#131622] border border-zinc-200 dark:border-zinc-800 text-xs font-semibold hover:bg-zinc-50 dark:hover:bg-zinc-900"
+                  >
+                    Load more posts ({matchedPosts.length - postsVisibleCount} more)
+                  </button>
+                </div>
+              )}
             </div>
           )}
         </section>
@@ -967,15 +1203,15 @@ export function NexoraExploreView({
       {/* ================= UNIFIED ALL EXPLORE DASHBOARD ================= */}
       {filter === 'all' && (
         <div className="space-y-7">
-          {/* 1. Global Explore Shortcuts */}
+          {/* 1. NEXORA World Discovery & Global Explore */}
           <section className="rounded-3xl bg-gradient-to-r from-purple-700 via-pink-600 to-orange-500 p-5 text-white shadow-lg space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
                 <p className="text-[11px] font-bold uppercase tracking-widest text-white/85 inline-flex items-center gap-1.5">
-                  <Globe className="w-3.5 h-3.5" /> Global Explore
+                  <Globe className="w-3.5 h-3.5" /> NEXORA World Discovery
                 </p>
                 <h2 className="text-lg sm:text-xl font-display font-bold mt-0.5">
-                  Planetary Maps, Weather, 3D Earth, World News &amp; Earth Alerts
+                  3D Earth, Global Weather, World News, Earth Alerts &amp; Regional Hubs
                 </h2>
               </div>
               <button
@@ -983,14 +1219,14 @@ export function NexoraExploreView({
                 onClick={() => setFilter('global')}
                 className="min-h-[38px] px-4 py-2 rounded-xl bg-white text-zinc-950 text-xs font-bold inline-flex items-center gap-1 hover:bg-white/90 cursor-pointer"
               >
-                Open Global Explore <ArrowUpRight className="w-3.5 h-3.5" />
+                Open World Explore <ArrowUpRight className="w-3.5 h-3.5" />
               </button>
             </div>
-            <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
               {[
-                { id: 'weather' as GlobalTabId, label: 'Weather', Icon: CloudSun },
-                { id: 'maps' as GlobalTabId, label: 'Google Maps', Icon: MapPin },
-                { id: 'earth' as GlobalTabId, label: '3D Earth', Icon: Globe },
+                { id: 'weather' as GlobalTabId, label: 'Global Weather', Icon: CloudSun },
+                { id: 'earth' as GlobalTabId, label: '3D Earth Globe', Icon: Globe },
                 { id: 'news' as GlobalTabId, label: 'World News', Icon: Newspaper },
                 { id: 'alerts' as GlobalTabId, label: 'Earth Alerts', Icon: AlertTriangle },
               ].map((item) => {
@@ -1004,6 +1240,33 @@ export function NexoraExploreView({
                   >
                     <Icon className="w-4 h-4 shrink-0" />
                     <span className="truncate">{item.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Regional Discovery Cards */}
+            <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 pt-1">
+              {worldRegions.map((reg) => {
+                const isSelected = locTerm === reg.queryTerm;
+                return (
+                  <button
+                    key={reg.id}
+                    type="button"
+                    onClick={() => {
+                      setLocationFilter(isSelected ? '' : reg.queryTerm);
+                      setAdvancedOpen(true);
+                    }}
+                    className={`rounded-2xl p-2.5 text-left transition-colors cursor-pointer border ${
+                      isSelected
+                        ? 'bg-white text-zinc-950 border-white'
+                        : 'bg-black/20 hover:bg-black/30 text-white border-white/15'
+                    }`}
+                  >
+                    <p className="text-xs font-bold truncate">{reg.label}</p>
+                    <p className={`text-[10px] font-mono mt-0.5 ${isSelected ? 'text-zinc-600' : 'text-white/80'}`}>
+                      {reg.members} members · {reg.regionPosts} posts
+                    </p>
                   </button>
                 );
               })}

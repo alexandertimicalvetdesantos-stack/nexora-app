@@ -293,7 +293,10 @@ export async function notifyMessageRecipients(payload: {
   conversationId: string;
   recipientUids: string[];
   senderName: string;
+  senderPhoto?: string;
   previewText: string;
+  dedupeKey?: string;
+  actionUrl?: string;
 }): Promise<{
   ok: boolean;
   realtimeDeliveredUids: string[];
@@ -308,6 +311,61 @@ export async function notifyMessageRecipients(payload: {
     signal: AbortSignal.timeout(6000),
   });
   return parseApiJson(res, '/api/messages/notify');
+}
+
+export async function dispatchRichNotificationPush(payload: {
+  recipientUid: string;
+  category: string;
+  kind: string;
+  title: string;
+  body?: string;
+  actorName?: string;
+  actorPhoto?: string;
+  targetId?: string;
+  dedupeKey?: string;
+  actionUrl?: string;
+  notificationId?: string;
+}): Promise<{
+  ok: boolean;
+  wsDelivered: boolean;
+  fcmConfigured: boolean;
+  fcmSentCount: number;
+}> {
+  const headers = await getAuthHeader();
+  const res = await safeFetch('/api/notifications/push', {
+    method: 'POST',
+    headers: { ...headers, 'Content-Type': 'application/json', Accept: 'application/json' },
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(5000),
+  });
+  return parseApiJson(res, '/api/notifications/push');
+}
+
+export async function inviteCallPeer(payload: {
+  callId: string;
+  calleeUid: string;
+  mode: 'audio' | 'video';
+  callerName: string;
+  callerPhoto?: string;
+  expiresAtMs?: number;
+  fcmTokens?: string[];
+}): Promise<{
+  ok: boolean;
+  callId: string;
+  calleeOnline: boolean;
+  wsDelivered: boolean;
+  fcmConfigured: boolean;
+  fcmSentCount: number;
+  expiresAtMs: number;
+}> {
+  const headers = await getAuthHeader();
+  const res = await safeFetch('/api/calls/invite', {
+    method: 'POST',
+    headers: { ...headers, 'Content-Type': 'application/json', Accept: 'application/json' },
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(6000),
+  });
+  return parseApiJson(res, '/api/calls/invite');
 }
 
 export async function searchMusicCatalogue(
@@ -1037,8 +1095,9 @@ export async function verifySportsPrediction(payload: {
 }
 
 export async function transcribeAudioWithOpenAi(payload: {
-  mimeType: string;
-  data: string;
+  mimeType?: string;
+  data?: string;
+  uploadUrl?: string;
   language?: string;
   prompt?: string;
 }): Promise<{
@@ -1055,3 +1114,57 @@ export async function transcribeAudioWithOpenAi(payload: {
   }));
   return parseApiJson(res, '/api/ai/transcribe');
 }
+
+export async function fetchSecurityDeviceInfo(): Promise<{
+  ok: boolean;
+  browser: string;
+  os: string;
+  deviceType: 'Mobile' | 'Tablet' | 'Desktop';
+  label: string;
+  networkMask: string;
+  checkedAtMs: number;
+}> {
+  const res = await fetchWithAuthRetry('/api/security/device-info', (headers) => ({
+    headers: { ...headers, Accept: 'application/json' },
+    signal: AbortSignal.timeout(8000),
+  }));
+  return parseApiJson(res, '/api/security/device-info');
+}
+
+export async function generateTwoFactorSetup(accountName?: string): Promise<{
+  ok: boolean;
+  secret: string;
+  otpAuthUri: string;
+  issuer: string;
+  accountName: string;
+  recoveryCodes: string[];
+  recoveryHashes: string[];
+}> {
+  const res = await fetchWithAuthRetry('/api/security/2fa/generate', (headers) => ({
+    method: 'POST',
+    headers: { ...headers, 'Content-Type': 'application/json', Accept: 'application/json' },
+    body: JSON.stringify({ accountName }),
+    signal: AbortSignal.timeout(10000),
+  }));
+  return parseApiJson(res, '/api/security/2fa/generate');
+}
+
+export async function verifyTwoFactorCode(payload: {
+  secret: string;
+  code: string;
+  recoveryHashes?: string[];
+}): Promise<{
+  ok: boolean;
+  verified: boolean;
+  method: 'totp' | 'recovery';
+  matchedHashIndex: number;
+}> {
+  const res = await fetchWithAuthRetry('/api/security/2fa/verify', (headers) => ({
+    method: 'POST',
+    headers: { ...headers, 'Content-Type': 'application/json', Accept: 'application/json' },
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(10000),
+  }));
+  return parseApiJson(res, '/api/security/2fa/verify');
+}
+

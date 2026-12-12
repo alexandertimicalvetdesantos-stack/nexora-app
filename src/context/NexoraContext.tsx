@@ -46,8 +46,36 @@ import {
   subscribeForegroundFcmMessages,
   OperationType,
 } from '../lib/firebase';
-import { fetchWebRtcIceServers } from '../lib/api';
-import { playNexoraSound } from '../lib/soundEffects';
+import { dispatchRichNotificationPush, fetchSecurityDeviceInfo, fetchWebRtcIceServers, inviteCallPeer } from '../lib/api';
+import {
+  getClientDeviceSummary,
+  getOrCreateLocalDeviceId,
+  safeParseVaultJson,
+  type DeviceSessionPayload,
+  type ScheduledMessagePayload,
+  type ScheduledPostPayload,
+  type TwoFactorVaultConfig,
+} from '../lib/security';
+import {
+  bindCallAudioUnlock,
+  playCategoryNotificationSound,
+  startIncomingRingtone,
+  startOutgoingRingback,
+  stopCallAudio,
+  triggerVibration,
+} from '../lib/soundEffects';
+import {
+  buildNotificationActionUrl,
+  formatNotificationForPrivacy,
+  getCategoryMeta,
+  isWithinDndHours,
+  mapKindToCategory,
+  NotificationDeduplicator,
+  parseSmartNotificationPrefs,
+  showBrowserRichNotification,
+  syncNotificationPrefsToServiceWorker,
+} from '../lib/notifications';
+import type { RichBannerItem } from '../components/RichNotificationBanner';
 import {
   ADMIN_EMAIL,
   type Profile,
@@ -55,6 +83,7 @@ import {
   type FriendRequestDoc,
   type FriendshipDoc,
   type BlockDoc,
+  type NotificationCategoryId,
   type NotificationDoc,
   type BookmarkDoc,
   type NoteDoc,
@@ -70,7 +99,7 @@ export interface ActiveCallState {
   peerPhoto?: string;
   mode: 'audio' | 'video';
   direction: 'incoming' | 'outgoing';
-  phase: 'ringing' | 'connecting' | 'connected' | 'reconnecting' | 'ended';
+  phase: 'calling' | 'ringing' | 'connecting' | 'connected' | 'reconnecting' | 'ended';
   durationSeconds: number;
   isMuted: boolean;
   isCameraOff: boolean;
@@ -79,6 +108,7 @@ export interface ActiveCallState {
   facingMode: 'user' | 'environment';
   minimized: boolean;
   statusNote?: string;
+  expiresAtMs?: number;
 }
 
 interface NexoraContextValue {
@@ -113,7 +143,12 @@ interface NexoraContextValue {
   typingByConv: Record<string, string[]>;
   darkMode: boolean;
   toggleDarkMode: () => void;
-  sessionSeconds: number;
+  sessionStartMs: number;
+  activeNotifBanner: RichBannerItem | null;
+  dismissNotifBanner: () => void;
+  markNotificationRead: (notificationId?: string) => Promise<void>;
+  triggerTestNotification: (category?: NotificationCategoryId) => void;
+  updateNotificationPreferences: (patch: Record<string, unknown>) => Promise<void>;
   toast: { id: number; text: string; tone?: 'info' | 'success' | 'error' } | null;
   showToast: (text: string, tone?: 'info' | 'success' | 'error') => void;
   // Auth
@@ -153,7 +188,14 @@ interface NexoraContextValue {
   removeFriend: (targetUid: string) => Promise<void>;
   blockUser: (targetUid: string, kind?: 'block' | 'restrict') => Promise<void>;
   unblockUser: (targetUid: string) => Promise<void>;
-  createNotification: (recipientUid: string, kind: string, title: string, body?: string, targetId?: string) => Promise<void>;
+  createNotification: (
+    recipientUid: string,
+    kind: string,
+    title: string,
+    body?: string,
+    targetId?: string,
+    opts?: { actionUrl?: string; dedupeKey?: string }
+  ) => Promise<void>;
   openDirectConversation: (targetUid: string) => Promise<string>;
   // Global Music Preview Player
   playingTrack: MusicTrack | null;
@@ -167,7 +209,7 @@ interface NexoraContextValue {
   startCall: (peerUid: string, mode: 'audio' | 'video') => Promise<void>;
   acceptCall: () => Promise<void>;
   declineCall: () => Promise<void>;
-  endCall: (reason?: 'ended' | 'missed' | 'declined') => Promise<void>;
+  endCall: (reason?: 'ended' | 'missed' | 'declined' | 'rejected') => Promise<void>;
   toggleCallMute: () => void;
   toggleCallCamera: () => void;
   toggleCallSpeaker: () => void;
@@ -175,6 +217,10 @@ interface NexoraContextValue {
   toggleScreenShare: () => Promise<void>;
   upgradeCallToVideo: () => Promise<void>;
   setCallMinimized: (min: boolean) => void;
+  // Two-Factor Security Gate
+  twoFactorConfig: TwoFactorVaultConfig | null;
+  twoFactorVerifiedThisSession: boolean;
+  setTwoFactorVerifiedThisSession: (verified: boolean) => void;
 }
 
 const NexoraContext = createContext<NexoraContextValue | null>(null);
@@ -227,7 +273,13 @@ export function NexoraProvider({ children }: { children: React.ReactNode }) {
   const [wsConnected, setWsConnected] = useState(false);
   const [typingByConv, setTypingByConv] = useState<Record<string, string[]>>({});
   const [toast, setToast] = useState<{ id: number; text: string; tone?: 'info' | 'success' | 'error' } | null>(null);
-  const [sessionSeconds, setSessionSeconds] = useState(0);
+  const [activeNotifBanner, setActiveNotifBanner] = useState<RichBannerItem | null>(null);
+  const sessionStartMsRef = useRef<number>(Date.now());
+  const sessionStartMs = sessionStartMsRef.current;
+  const notifDeduperRef = useRef(new NotificationDeduplicator());
+  const myPrivateRef = useRef<UserPrivate | null>(null);
+  myPrivateRef.current = myPrivate;
+  const inFlightProfilesRef = useRef<Map<string, Promise<Profile | null>>>(new Map());
 
   const [darkMode, setDarkMode] = useState<boolean>(() => {
     try {
@@ -259,6 +311,9 @@ export function NexoraProvider({ children }: { children: React.ReactNode }) {
   const [activeCall, setActiveCall] = useState<ActiveCallState | null>(null);
   const activeCallRef = useRef<ActiveCallState | null>(null);
   activeCallRef.current = activeCall;
+  const [twoFactorConfig, setTwoFactorConfig] = useState<TwoFactorVaultConfig | null>(null);
+  const [twoFactorVerifiedThisSession, setTwoFactorVerifiedThisSession] = useState(false);
+  const dispatchedScheduleIdsRef = useRef<Set<string>>(new Set());
 
   const showToast = useCallback((text: string, tone: 'info' | 'success' | 'error' = 'info') => {
     const id = Date.now();
@@ -294,23 +349,148 @@ export function NexoraProvider({ children }: { children: React.ReactNode }) {
     enabled: true,
     quiet: false,
     tone: 'chime' as NonNullable<UserPrivate['notificationTone']>,
+    volume: 0.85,
   });
   notifSoundPrefsRef.current = {
     enabled: myPrivate?.notificationSound !== false,
     quiet: Boolean(myPrivate?.quietMode),
     tone: myPrivate?.notificationTone || 'chime',
+    volume: typeof myPrivate?.soundVolume === 'number' ? myPrivate.soundVolume : 0.85,
   };
 
-  // Real session screen-time tracker (Digital Wellbeing)
   useEffect(() => {
-    if (!user) return;
-    const timer = window.setInterval(() => {
-      if (document.visibilityState === 'visible') {
-        setSessionSeconds((s) => s + 1);
+    bindCallAudioUnlock();
+  }, []);
+
+  // Sync user notification privacy & DND schedule to Service Worker cache for background FCM
+  useEffect(() => {
+    const prefs = parseSmartNotificationPrefs(myPrivate);
+    void syncNotificationPrefsToServiceWorker(prefs);
+  }, [myPrivate]);
+
+  const dismissNotifBanner = useCallback(() => {
+    setActiveNotifBanner(null);
+  }, []);
+
+  const markNotificationRead = useCallback(async (notificationId?: string) => {
+    if (!notificationId) return;
+    try {
+      await updateDoc(doc(db, 'notifications', notificationId), { isRead: true });
+    } catch {
+      // non-fatal
+    }
+  }, []);
+
+  const dispatchSmartAlert = useCallback(
+    (opts: {
+      notificationId?: string;
+      dedupeKey?: string;
+      category?: NotificationCategoryId;
+      kind?: string;
+      actorUid?: string;
+      actorName?: string;
+      actorPhoto?: string;
+      title: string;
+      body?: string;
+      targetId?: string;
+      actionUrl?: string;
+      skipActiveConvCheck?: boolean;
+      forcePreview?: boolean;
+    }) => {
+      const cat = mapKindToCategory(opts.kind, opts.category);
+      if (
+        !opts.skipActiveConvCheck &&
+        cat === 'messages' &&
+        opts.targetId &&
+        opts.targetId === activeOpenConvIdRef.current
+      ) {
+        return;
       }
-    }, 1000);
-    return () => window.clearInterval(timer);
-  }, [user]);
+      if (!opts.skipActiveConvCheck && cat === 'messages' && opts.targetId && mutedConvIdsRef.current.has(opts.targetId)) {
+        return;
+      }
+      if (!opts.forcePreview && opts.dedupeKey) {
+        if (notifDeduperRef.current.markAndCheck(opts.dedupeKey, 20_000)) {
+          return;
+        }
+      }
+
+      const prefs = parseSmartNotificationPrefs(myPrivateRef.current);
+      const catCfg = prefs.categories[cat];
+      if (!opts.forcePreview && !catCfg.enabled) {
+        return;
+      }
+
+      const dndActive = isWithinDndHours(prefs.dndEnabled, prefs.dndStartHour, prefs.dndEndHour);
+      const shouldSilenceSound = !opts.forcePreview && (!prefs.masterEnabled || prefs.quietMode || dndActive || catCfg.silent);
+
+      if (!shouldSilenceSound) {
+        playCategoryNotificationSound(
+          cat,
+          catCfg.sound,
+          prefs.soundVolume,
+          myPrivateRef.current?.customRingtoneUrl
+        );
+      }
+
+      const catMeta = getCategoryMeta(cat);
+      if ((opts.forcePreview || !shouldSilenceSound) && prefs.vibrationEnabled && catCfg.vibrate) {
+        triggerVibration(catMeta.vibrationPattern);
+      }
+
+      const formatted = formatNotificationForPrivacy({
+        title: opts.title,
+        body: opts.body,
+        actorName: opts.actorName,
+        categoryLabel: catMeta.label,
+        privacy: opts.forcePreview ? 'full' : prefs.lockScreenPrivacy,
+        richPreviews: opts.forcePreview ? true : prefs.richPreviews,
+      });
+
+      const actionUrl =
+        opts.actionUrl ||
+        buildNotificationActionUrl({
+          kind: opts.kind,
+          targetId: opts.targetId,
+          actorUid: opts.actorUid,
+          category: cat,
+        });
+
+      const resolvedPhoto =
+        prefs.lockScreenPrivacy === 'hidden' && !opts.forcePreview ? undefined : opts.actorPhoto;
+
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+        showBrowserRichNotification({
+          title: formatted.title,
+          body: formatted.body,
+          icon: resolvedPhoto,
+          tag: opts.dedupeKey || `nexora-${cat}-${opts.targetId || opts.actorUid || 'alert'}`,
+          vibrate: shouldSilenceSound ? undefined : catMeta.vibrationPattern,
+          silent: shouldSilenceSound,
+          actionUrl,
+          onNavigate: (url) => {
+            window.dispatchEvent(new CustomEvent('nexora:navigate', { detail: { actionUrl: url } }));
+          },
+        });
+      }
+
+      setActiveNotifBanner({
+        id: `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        notificationId: opts.notificationId,
+        category: cat,
+        kind: opts.kind || cat,
+        actorUid: opts.actorUid || '',
+        actorName: opts.actorName || 'NEXORA',
+        actorPhoto: resolvedPhoto,
+        title: formatted.title,
+        body: formatted.body,
+        targetId: opts.targetId,
+        actionUrl,
+        createdAtMs: Date.now(),
+      });
+    },
+    []
+  );
 
   // Subscribe to global non-crashing Firestore error bus
   useEffect(() => {
@@ -793,6 +973,8 @@ export function NexoraProvider({ children }: { children: React.ReactNode }) {
         setConversations([]);
         setBookmarks([]);
         setNotes([]);
+        setTwoFactorConfig(null);
+        setTwoFactorVerifiedThisSession(false);
       }
     });
     return unsub;
@@ -919,9 +1101,23 @@ export function NexoraProvider({ children }: { children: React.ReactNode }) {
             return bm - am;
           });
           if (notifInitialized) {
-            const hasNewUnread = items.some((n) => !n.isRead && !seenNotifIds.has(n.id));
-            if (hasNewUnread && notifSoundPrefsRef.current.enabled && !notifSoundPrefsRef.current.quiet) {
-              playNexoraSound(notifSoundPrefsRef.current.tone);
+            const freshUnread = items.filter((n) => !n.isRead && !seenNotifIds.has(n.id));
+            if (freshUnread.length > 0) {
+              const latest = freshUnread[0];
+              const actor = profilesMapRef.current[latest.actorUid];
+              dispatchSmartAlert({
+                notificationId: latest.id,
+                dedupeKey: latest.dedupeKey || `notif:${latest.id}`,
+                category: latest.category,
+                kind: latest.kind,
+                actorUid: latest.actorUid,
+                actorName: actor?.displayName || latest.actorName || 'NEXORA Member',
+                actorPhoto: actor?.photoURL || latest.actorPhoto,
+                title: latest.title,
+                body: latest.body,
+                targetId: latest.targetId,
+                actionUrl: latest.actionUrl,
+              });
             }
           }
           for (const n of items) seenNotifIds.add(n.id);
@@ -1014,26 +1210,241 @@ export function NexoraProvider({ children }: { children: React.ReactNode }) {
     };
   }, [authReady, uid, firestoreEpoch, writeCachedProfile]);
 
+  // Register current login device, listen for remote sign-out & 2FA config, and run scheduled queue dispatcher
+  useEffect(() => {
+    if (!authReady || !uid) return;
+    const localDeviceId = getOrCreateLocalDeviceId();
+    const deviceDocId = `dev_${localDeviceId}`;
+    let deviceSignedInThisBoot = true;
+
+    const registerDevice = async () => {
+      const localSummary = getClientDeviceSummary();
+      let serverSummary: {
+        browser: string;
+        os: string;
+        deviceType: 'Mobile' | 'Tablet' | 'Desktop';
+        label: string;
+        networkMask: string;
+      } | null = null;
+      try {
+        serverSummary = await fetchSecurityDeviceInfo();
+      } catch {
+        // Fallback cleanly to browser summary
+      }
+      const deviceDocRef = doc(db, 'userVault', uid, 'items', deviceDocId);
+      const existingSnap = await getDoc(deviceDocRef).catch(() => null);
+      const existingData = existingSnap?.exists()
+        ? safeParseVaultJson<DeviceSessionPayload | null>(
+            (existingSnap.data() as { payloadJson?: string }).payloadJson,
+            null
+          )
+        : null;
+
+      if (existingData?.revoked) {
+        // User signed in fresh after a remote sign-out — restore active flag
+        deviceSignedInThisBoot = true;
+      }
+
+      const payload: DeviceSessionPayload = {
+        deviceId: localDeviceId,
+        label: serverSummary?.label || localSummary.label,
+        browser: serverSummary?.browser || localSummary.browser,
+        os: serverSummary?.os || localSummary.os,
+        deviceType: serverSummary?.deviceType || localSummary.deviceType,
+        networkMask: serverSummary?.networkMask || 'Active Session',
+        isPwa: localSummary.isPwa,
+        lastActiveMs: Date.now(),
+        revoked: false,
+      };
+      await setDoc(deviceDocRef, {
+        uid,
+        kind: 'security_device',
+        title: payload.label.slice(0, 160),
+        payloadJson: JSON.stringify(payload),
+        createdAt: existingSnap?.exists() ? (existingSnap.data()?.createdAt || serverTimestamp()) : serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      }).catch(() => {});
+    };
+
+    void registerDevice();
+
+    const unsubDevice = onSnapshot(
+      doc(db, 'userVault', uid, 'items', deviceDocId),
+      (snap) => {
+        if (!deviceSignedInThisBoot || !snap.exists()) return;
+        const parsed = safeParseVaultJson<DeviceSessionPayload | null>(
+          (snap.data() as { payloadJson?: string })?.payloadJson,
+          null
+        );
+        if (parsed?.revoked) {
+          deviceSignedInThisBoot = false;
+          showToast('This device session was signed out remotely.', 'info');
+          void signOut(auth);
+        }
+      },
+      () => {}
+    );
+
+    const unsub2fa = onSnapshot(
+      doc(db, 'userVault', uid, 'items', 'two_factor_config'),
+      (snap) => {
+        if (!snap.exists()) {
+          setTwoFactorConfig(null);
+          return;
+        }
+        const cfg = safeParseVaultJson<TwoFactorVaultConfig | null>(
+          (snap.data() as { payloadJson?: string })?.payloadJson,
+          null
+        );
+        setTwoFactorConfig(cfg);
+        if (cfg?.enabled && Array.isArray(cfg.trustedDeviceIds) && cfg.trustedDeviceIds.includes(localDeviceId)) {
+          setTwoFactorVerifiedThisSession(true);
+        }
+      },
+      () => {}
+    );
+
+    const processDueSchedules = async () => {
+      try {
+        const snap = await getDocs(query(collection(db, 'userVault', uid, 'items'), limit(80)));
+        const now = Date.now();
+        for (const itemDoc of snap.docs) {
+          const row = itemDoc.data() as { kind?: string; payloadJson?: string; title?: string };
+          if (row.kind !== 'scheduled_post' && row.kind !== 'scheduled_message') continue;
+          if (dispatchedScheduleIdsRef.current.has(itemDoc.id)) continue;
+
+          if (row.kind === 'scheduled_post') {
+            const p = safeParseVaultJson<ScheduledPostPayload | null>(row.payloadJson, null);
+            if (!p || p.status !== 'scheduled' || p.scheduledAtMs > now) continue;
+            dispatchedScheduleIdsRef.current.add(itemDoc.id);
+            try {
+              await addDoc(collection(db, 'posts'), {
+                authorUid: uid,
+                kind: p.mediaUrls?.length ? p.kind : 'text',
+                caption: (p.caption || '').slice(0, 2200),
+                mediaUrls: Array.isArray(p.mediaUrls) ? p.mediaUrls : [],
+                filter: p.filter || 'none',
+                location: (p.location || '').slice(0, 120),
+                hashtags: Array.isArray(p.hashtags) ? p.hashtags.slice(0, 15) : [],
+                mentions: Array.isArray(p.mentions) ? p.mentions.slice(0, 15) : [],
+                musicTrack: p.musicTrack || null,
+                privacy: p.privacy || 'public',
+                isDraft: false,
+                likesCount: 0,
+                commentsCount: 0,
+                repostsCount: 0,
+                savesCount: 0,
+                createdAt: serverTimestamp(),
+                updatedAt: serverTimestamp(),
+              });
+              await updateDoc(itemDoc.ref, {
+                payloadJson: JSON.stringify({ ...p, status: 'published' }),
+                updatedAt: serverTimestamp(),
+              });
+              showToast('Scheduled post published!', 'success');
+            } catch (err) {
+              dispatchedScheduleIdsRef.current.delete(itemDoc.id);
+              await updateDoc(itemDoc.ref, {
+                payloadJson: JSON.stringify({
+                  ...p,
+                  status: 'failed',
+                  errorText: err instanceof Error ? err.message : 'Publish failed',
+                }),
+                updatedAt: serverTimestamp(),
+              }).catch(() => {});
+            }
+          } else if (row.kind === 'scheduled_message') {
+            const m = safeParseVaultJson<ScheduledMessagePayload | null>(row.payloadJson, null);
+            if (!m || m.status !== 'scheduled' || m.scheduledAtMs > now || !m.conversationId) continue;
+            dispatchedScheduleIdsRef.current.add(itemDoc.id);
+            try {
+              const convRef = doc(db, 'conversations', m.conversationId);
+              const convSnap = await getDoc(convRef);
+              const convMembers: string[] = Array.isArray(convSnap.data()?.members)
+                ? (convSnap.data()!.members as string[])
+                : [];
+              await addDoc(collection(db, 'conversations', m.conversationId, 'messages'), {
+                senderUid: uid,
+                text: (m.text || '').slice(0, 2000),
+                kind: 'text',
+                status: 'sent',
+                deliveredToUids: [],
+                readByUids: [uid],
+                isEdited: false,
+                isDeleted: false,
+                createdAt: serverTimestamp(),
+                updatedAt: serverTimestamp(),
+              });
+              const unreadPatch: Record<string, unknown> = {};
+              for (const memberId of convMembers) {
+                if (memberId !== uid) unreadPatch[`unreadByUid.${memberId}`] = increment(1);
+              }
+              await updateDoc(convRef, {
+                lastMessageText: (m.text || '').slice(0, 140),
+                lastMessageSenderUid: uid,
+                ...unreadPatch,
+                updatedAt: serverTimestamp(),
+              });
+              await updateDoc(itemDoc.ref, {
+                payloadJson: JSON.stringify({ ...m, status: 'sent' }),
+                updatedAt: serverTimestamp(),
+              });
+              showToast('Scheduled message delivered!', 'success');
+            } catch (err) {
+              dispatchedScheduleIdsRef.current.delete(itemDoc.id);
+              await updateDoc(itemDoc.ref, {
+                payloadJson: JSON.stringify({
+                  ...m,
+                  status: 'failed',
+                  errorText: err instanceof Error ? err.message : 'Send failed',
+                }),
+                updatedAt: serverTimestamp(),
+              }).catch(() => {});
+            }
+          }
+        }
+      } catch {
+        // silent background poll error
+      }
+    };
+
+    const bootTimer = window.setTimeout(() => void processDueSchedules(), 2500);
+    const intervalId = window.setInterval(() => void processDueSchedules(), 25_000);
+
+    return () => {
+      unsubDevice();
+      unsub2fa();
+      window.clearTimeout(bootTimer);
+      window.clearInterval(intervalId);
+    };
+  }, [authReady, showToast, uid]);
+
   // Foreground FCM push listener
   useEffect(() => {
     if (!authReady || !uid) return;
     let dispose: (() => void) | undefined;
     subscribeForegroundFcmMessages((payload) => {
-      if (payload.conversationId && payload.conversationId === activeOpenConvIdRef.current) return;
-      if (payload.conversationId && mutedConvIdsRef.current.has(payload.conversationId)) return;
-      if (notifSoundPrefsRef.current.enabled && !notifSoundPrefsRef.current.quiet) {
-        playNexoraSound(notifSoundPrefsRef.current.tone);
-      }
-      if (payload.title || payload.body) {
-        showToast(`${payload.title || 'New Message'}: ${payload.body || ''}`, 'info');
-      }
+      dispatchSmartAlert({
+        dedupeKey:
+          payload.dedupeKey ||
+          (payload.conversationId ? `msg:${payload.conversationId}:${payload.body || ''}` : undefined),
+        category: payload.category as NotificationCategoryId | undefined,
+        kind: payload.kind || (payload.conversationId ? 'message' : 'general'),
+        actorUid: payload.actorUid,
+        actorName: payload.actorName || payload.title || 'NEXORA',
+        actorPhoto: payload.actorPhoto,
+        title: payload.title || 'NEXORA',
+        body: payload.body || '',
+        targetId: payload.targetId || payload.conversationId,
+        actionUrl: payload.actionUrl,
+      });
     }).then((unsub) => {
       dispose = unsub;
     });
     return () => {
       dispose?.();
     };
-  }, [authReady, uid, showToast]);
+  }, [authReady, dispatchSmartAlert, uid]);
 
   const setActiveOpenConversationId = useCallback((convId: string | null) => {
     activeOpenConvIdRef.current = convId;
@@ -1041,6 +1452,9 @@ export function NexoraProvider({ children }: { children: React.ReactNode }) {
 
   const enableWebPush = useCallback(async (): Promise<{ enabled: boolean; reason?: string }> => {
     if (!uid) return { enabled: false, reason: 'Sign in required.' };
+    if (typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'default') {
+      await Notification.requestPermission().catch(() => 'denied');
+    }
     const res = await registerWebPushNotifications();
     if (res.enabled && res.token) {
       await updateDoc(doc(db, 'users', uid), {
@@ -1048,9 +1462,47 @@ export function NexoraProvider({ children }: { children: React.ReactNode }) {
         webPushEnabled: true,
         updatedAt: serverTimestamp(),
       }).catch(() => {});
+      showToast('Push notifications enabled!', 'success');
+    } else if (typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'granted') {
+      showToast(
+        res.reason ? `Browser alerts granted (${res.reason})` : 'Browser notifications enabled!',
+        'info'
+      );
+    } else if (res.reason) {
+      showToast(res.reason, 'info');
     }
     return { enabled: res.enabled, reason: res.reason };
-  }, [uid]);
+  }, [showToast, uid]);
+
+  const updateNotificationPreferences = useCallback(
+    async (patch: Record<string, unknown>) => {
+      if (!uid) return;
+      try {
+        if (myPrivateRef.current) {
+          await updateDoc(doc(db, 'users', uid), { ...patch, updatedAt: serverTimestamp() });
+        } else {
+          await setDoc(
+            doc(db, 'users', uid),
+            {
+              uid,
+              email: (auth.currentUser?.email || '').slice(0, 254),
+              language: 'en',
+              quietMode: false,
+              focusMode: false,
+              ...patch,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            },
+            { merge: true }
+          );
+        }
+      } catch (err) {
+        showToast(formatFirestoreError(err).message, 'error');
+        handleFirestoreError(err, OperationType.UPDATE, `users/${uid}`);
+      }
+    },
+    [showToast, uid]
+  );
 
   const profilesMap = useMemo(() => {
     const map: Record<string, Profile> = { ...peerProfiles };
@@ -1062,29 +1514,56 @@ export function NexoraProvider({ children }: { children: React.ReactNode }) {
   const profilesMapRef = useRef(profilesMap);
   profilesMapRef.current = profilesMap;
 
-  const ensureProfilesLoaded = useCallback(async (uids: string[]) => {
-    const missing = Array.from(new Set(uids)).filter(
-      (id) => Boolean(id) && !profilesMapRef.current[id] && !fetchedPeerUidsRef.current.has(id)
-    );
-    if (missing.length === 0) return;
-    missing.forEach((id) => fetchedPeerUidsRef.current.add(id));
-    const loaded: Record<string, Profile> = {};
-    await Promise.all(
-      missing.slice(0, 30).map(async (targetUid) => {
-        try {
-          const snap = await getDoc(doc(db, 'profiles', targetUid));
-          if (snap.exists()) {
-            loaded[targetUid] = snap.data() as Profile;
-          }
-        } catch {
-          // non-fatal individual lookup
+  const ensureProfilesLoaded = useCallback(
+    async (uids: string[]) => {
+      const missing = Array.from(new Set(uids)).filter(
+        (id) => Boolean(id) && !profilesMapRef.current[id] && !fetchedPeerUidsRef.current.has(id)
+      );
+      if (missing.length === 0) return;
+
+      const cachedHits: Record<string, Profile> = {};
+      const networkNeeded: string[] = [];
+      for (const id of missing) {
+        const cached = readCachedProfile(id);
+        if (cached) {
+          cachedHits[id] = cached;
+          fetchedPeerUidsRef.current.add(id);
+        } else {
+          networkNeeded.push(id);
         }
-      })
-    );
-    if (Object.keys(loaded).length > 0) {
-      setPeerProfiles((prev) => ({ ...prev, ...loaded }));
-    }
-  }, []);
+      }
+      if (Object.keys(cachedHits).length > 0) {
+        setPeerProfiles((prev) => ({ ...prev, ...cachedHits }));
+      }
+      if (networkNeeded.length === 0) return;
+
+      const loaded: Record<string, Profile> = {};
+      await Promise.all(
+        networkNeeded.slice(0, 30).map(async (targetUid) => {
+          fetchedPeerUidsRef.current.add(targetUid);
+          let inflight = inFlightProfilesRef.current.get(targetUid);
+          if (!inflight) {
+            inflight = getDoc(doc(db, 'profiles', targetUid))
+              .then((snap) => (snap.exists() ? (snap.data() as Profile) : null))
+              .catch(() => null)
+              .finally(() => {
+                inFlightProfilesRef.current.delete(targetUid);
+              });
+            inFlightProfilesRef.current.set(targetUid, inflight);
+          }
+          const profile = await inflight;
+          if (profile) {
+            loaded[targetUid] = profile;
+            writeCachedProfile(profile);
+          }
+        })
+      );
+      if (Object.keys(loaded).length > 0) {
+        setPeerProfiles((prev) => ({ ...prev, ...loaded }));
+      }
+    },
+    [readCachedProfile, writeCachedProfile]
+  );
 
   useEffect(() => {
     if (!uid) return;
@@ -1110,6 +1589,25 @@ export function NexoraProvider({ children }: { children: React.ReactNode }) {
 
   const myProfile = uid ? ownProfile || profilesMap[uid] || null : null;
 
+  const triggerTestNotification = useCallback(
+    (category: NotificationCategoryId = 'messages') => {
+      const catMeta = getCategoryMeta(category);
+      dispatchSmartAlert({
+        category,
+        kind: category,
+        actorUid: uid || 'preview',
+        actorName: myProfile?.displayName || 'NEXORA Smart Alerts',
+        actorPhoto: myProfile?.photoURL,
+        title: `${catMeta.label} Preview`,
+        body: `This is a live preview of your ${catMeta.label.toLowerCase()} sound, banner layout, and tap-to-open behavior.`,
+        actionUrl: '/?view=notification_settings',
+        skipActiveConvCheck: true,
+        forcePreview: true,
+      });
+    },
+    [dispatchSmartAlert, myProfile?.displayName, myProfile?.photoURL, uid]
+  );
+
   const friendRequests = useMemo(() => {
     const map = new Map<string, FriendRequestDoc>();
     for (const r of sentRequests) map.set(r.id, r);
@@ -1126,9 +1624,10 @@ export function NexoraProvider({ children }: { children: React.ReactNode }) {
     if (!uid) return 0;
     let total = 0;
     for (const conv of conversations) {
+      const hidden = Array.isArray(conv.hiddenForUids) && conv.hiddenForUids.includes(uid);
       const archived = Array.isArray(conv.archivedByUids) && conv.archivedByUids.includes(uid);
       const muted = Array.isArray(conv.mutedByUids) && conv.mutedByUids.includes(uid);
-      if (archived || muted) continue;
+      if (hidden || archived || muted) continue;
       const count = conv.unreadByUid?.[uid];
       if (typeof count === 'number' && count > 0) {
         total += count;
@@ -1145,6 +1644,7 @@ export function NexoraProvider({ children }: { children: React.ReactNode }) {
 
   // WebRTC cleanup helper
   const cleanupCallMedia = useCallback(() => {
+    stopCallAudio();
     if (ringTimeoutRef.current) {
       window.clearTimeout(ringTimeoutRef.current);
       ringTimeoutRef.current = null;
@@ -1195,7 +1695,53 @@ export function NexoraProvider({ children }: { children: React.ReactNode }) {
     return () => window.clearInterval(t);
   }, [activeCall?.phase]);
 
-  // Resilient Firestore call status watcher (handles dropped WS packets)
+  // Synchronized Call Ringtones & Outgoing Ringback Playback
+  useEffect(() => {
+    if (!activeCall) {
+      stopCallAudio();
+      return;
+    }
+    if (activeCall.direction === 'incoming' && activeCall.phase === 'ringing') {
+      startIncomingRingtone(activeCall.mode, {
+        enabled: myPrivate?.callRingtoneEnabled !== false,
+        quietMode: Boolean(myPrivate?.quietMode),
+        volume: typeof myPrivate?.soundVolume === 'number' ? myPrivate.soundVolume : 0.85,
+        voiceRingtone: myPrivate?.ringtoneVoice || 'aurora',
+        videoRingtone: myPrivate?.ringtoneVideo || 'cinema',
+        customRingtoneUrl: myPrivate?.customRingtoneUrl,
+      });
+    } else if (
+      activeCall.direction === 'outgoing' &&
+      (activeCall.phase === 'calling' || activeCall.phase === 'ringing')
+    ) {
+      startOutgoingRingback({
+        enabled: myPrivate?.outgoingToneEnabled !== false,
+        quietMode: Boolean(myPrivate?.quietMode),
+        volume: typeof myPrivate?.soundVolume === 'number' ? myPrivate.soundVolume : 0.75,
+        outgoingTone: myPrivate?.outgoingTone || 'us_ringback',
+      });
+    } else {
+      stopCallAudio();
+    }
+    return () => {
+      stopCallAudio();
+    };
+  }, [
+    activeCall?.callId,
+    activeCall?.phase,
+    activeCall?.direction,
+    activeCall?.mode,
+    myPrivate?.callRingtoneEnabled,
+    myPrivate?.outgoingToneEnabled,
+    myPrivate?.quietMode,
+    myPrivate?.soundVolume,
+    myPrivate?.ringtoneVoice,
+    myPrivate?.ringtoneVideo,
+    myPrivate?.outgoingTone,
+    myPrivate?.customRingtoneUrl,
+  ]);
+
+  // Resilient Firestore call status watcher (handles dropped WS packets & calling -> ringing acks)
   useEffect(() => {
     const callId = activeCall?.callId;
     if (!callId) return;
@@ -1204,9 +1750,21 @@ export function NexoraProvider({ children }: { children: React.ReactNode }) {
       (snap) => {
         if (!snap.exists()) return;
         const data = snap.data() as { status?: string };
+        const current = activeCallRef.current;
+        if (!current || current.callId !== callId) return;
+        if (data.status === 'ringing' && current.direction === 'outgoing' && current.phase === 'calling') {
+          setActiveCall((prev) =>
+            prev && prev.callId === callId && prev.phase === 'calling'
+              ? { ...prev, phase: 'ringing', statusNote: undefined }
+              : prev
+          );
+          return;
+        }
         if (
-          (data.status === 'ended' || data.status === 'declined' || data.status === 'missed') &&
-          activeCallRef.current?.callId === callId
+          data.status === 'ended' ||
+          data.status === 'declined' ||
+          data.status === 'rejected' ||
+          data.status === 'missed'
         ) {
           cleanupCallMedia();
           setActiveCall(null);
@@ -1329,26 +1887,67 @@ export function NexoraProvider({ children }: { children: React.ReactNode }) {
 
             if (type === 'message:notify') {
               const convId = String(msg.conversationId || '');
-              if (convId && convId === activeOpenConvIdRef.current) return;
-              if (convId && mutedConvIdsRef.current.has(convId)) return;
-              if (notifSoundPrefsRef.current.enabled && !notifSoundPrefsRef.current.quiet) {
-                playNexoraSound(notifSoundPrefsRef.current.tone);
-              }
               const senderName = String(msg.senderName || 'New message');
-              const previewText = String(msg.previewText || '');
-              showToast(previewText ? `${senderName}: ${previewText}` : senderName, 'info');
+              const previewText = String(msg.previewText || 'Sent you a message');
+              const fromUid = String(msg.fromUid || '');
+              const senderPhoto = String(msg.senderPhoto || profilesMapRef.current[fromUid]?.photoURL || '');
+              const dedupeKey = String(msg.dedupeKey || (convId ? `msg:${convId}:${previewText}` : ''));
+              dispatchSmartAlert({
+                dedupeKey: dedupeKey || undefined,
+                category: 'messages',
+                kind: 'message',
+                actorUid: fromUid,
+                actorName: senderName,
+                actorPhoto: senderPhoto || undefined,
+                title: senderName,
+                body: previewText,
+                targetId: convId,
+                actionUrl: String(msg.actionUrl || `/?view=message&convId=${encodeURIComponent(convId)}`),
+              });
+              return;
+            }
+
+            if (type === 'app:notify') {
+              const cat = mapKindToCategory(
+                String(msg.kind || ''),
+                msg.category as NotificationCategoryId | undefined
+              );
+              const actorUid = String(msg.actorUid || '');
+              const actorName = String(msg.actorName || profilesMapRef.current[actorUid]?.displayName || 'NEXORA Member');
+              const actorPhoto = String(msg.actorPhoto || profilesMapRef.current[actorUid]?.photoURL || '');
+              const notificationId = String(msg.notificationId || '');
+              dispatchSmartAlert({
+                notificationId: notificationId || undefined,
+                dedupeKey: String(msg.dedupeKey || (notificationId ? `notif:${notificationId}` : '')),
+                category: cat,
+                kind: String(msg.kind || cat),
+                actorUid,
+                actorName,
+                actorPhoto: actorPhoto || undefined,
+                title: String(msg.title || 'NEXORA'),
+                body: String(msg.body || ''),
+                targetId: String(msg.targetId || ''),
+                actionUrl: String(msg.actionUrl || '/?view=notifications'),
+              });
               return;
             }
 
             if (type === 'call:ring') {
-              if (activeCallRef.current) {
-                sendWs({ type: 'call:decline', callId: String(msg.callId || ''), toUid: String(msg.fromUid || '') });
+              const callId = String(msg.callId || '');
+              const fromUid = String(msg.fromUid || '');
+              const expiresAtMs = Number(msg.expiresAtMs || 0);
+              if (expiresAtMs > 0 && expiresAtMs <= Date.now()) {
                 return;
               }
-              const fromUid = String(msg.fromUid || '');
+              if (activeCallRef.current) {
+                if (activeCallRef.current.callId !== callId) {
+                  sendWs({ type: 'call:decline', callId, toUid: fromUid });
+                }
+                return;
+              }
               const peer = profilesMapRef.current[fromUid];
               setActiveCall({
-                callId: String(msg.callId || ''),
+                callId,
                 peerUid: fromUid,
                 peerName: String(msg.callerName || peer?.displayName || 'NEXORA User'),
                 peerPhoto: String(msg.callerPhoto || peer?.photoURL || ''),
@@ -1362,34 +1961,46 @@ export function NexoraProvider({ children }: { children: React.ReactNode }) {
                 isScreenSharing: false,
                 facingMode: 'user',
                 minimized: false,
+                expiresAtMs: expiresAtMs || undefined,
               });
+              // Acknowledge delivery so caller transitions from "Calling..." -> "Ringing..."
+              sendWs({ type: 'call:ringing-ack', callId, toUid: fromUid });
+              if (callId) {
+                updateDoc(doc(db, 'calls', callId), {
+                  status: 'ringing',
+                  ringingAtMs: Date.now(),
+                  updatedAt: serverTimestamp(),
+                }).catch(() => {});
+              }
+              return;
+            }
+
+            if (type === 'call:queued') {
+              const callId = String(msg.callId || '');
+              const current = activeCallRef.current;
+              if (current?.callId === callId && current.phase === 'calling') {
+                setActiveCall((prev) =>
+                  prev && prev.callId === callId
+                    ? { ...prev, statusNote: 'Waiting for peer connection...' }
+                    : prev
+                );
+              }
+              return;
+            }
+
+            if (type === 'call:ringing-ack') {
+              const callId = String(msg.callId || '');
+              const current = activeCallRef.current;
+              if (current?.callId === callId && current.direction === 'outgoing' && current.phase === 'calling') {
+                setActiveCall((prev) =>
+                  prev && prev.callId === callId ? { ...prev, phase: 'ringing', statusNote: undefined } : prev
+                );
+              }
               return;
             }
 
             if (type === 'call:unavailable') {
-              const callId = String(msg.callId || '');
-              const current = activeCallRef.current;
-              if (current?.callId === callId) {
-                updateDoc(doc(db, 'calls', callId), {
-                  status: 'missed',
-                  updatedAt: serverTimestamp(),
-                }).catch(() => {});
-                if (user?.uid && current.peerUid && current.peerUid !== user.uid) {
-                  addDoc(collection(db, 'notifications'), {
-                    recipientUid: current.peerUid,
-                    actorUid: user.uid,
-                    kind: 'missed_call',
-                    title: `Missed ${current.mode} call`,
-                    body: `You missed a ${current.mode} call from ${myProfile?.displayName || 'a NEXORA member'}.`,
-                    targetId: callId.slice(0, 128),
-                    isRead: false,
-                    createdAt: serverTimestamp(),
-                  }).catch(() => {});
-                }
-                cleanupCallMedia();
-                setActiveCall(null);
-                showToast('Friend is currently offline (missed call logged).', 'info');
-              }
+              // Preserve calling invitation gracefully until timeout
               return;
             }
 
@@ -1456,12 +2067,15 @@ export function NexoraProvider({ children }: { children: React.ReactNode }) {
               return;
             }
 
-            if (type === 'call:decline' || type === 'call:end') {
+            if (type === 'call:decline' || type === 'call:reject' || type === 'call:end') {
               const callId = String(msg.callId || '');
               if (activeCallRef.current?.callId === callId) {
                 cleanupCallMedia();
                 setActiveCall(null);
-                showToast(type === 'call:decline' ? 'Call declined.' : 'Call ended.', 'info');
+                showToast(
+                  type === 'call:decline' || type === 'call:reject' ? 'Call declined.' : 'Call ended.',
+                  'info'
+                );
               }
             }
           } catch {
@@ -1494,6 +2108,68 @@ export function NexoraProvider({ children }: { children: React.ReactNode }) {
       }
     };
   }, [authReady, user, cleanupCallMedia, createPeerConnection, sendWs, showToast]);
+
+  // Firestore active incoming call listener (recovers calls received while offline / reconnecting)
+  useEffect(() => {
+    if (!authReady || !user) return;
+    const callsQuery = query(
+      collection(db, 'calls'),
+      where('participants', 'array-contains', user.uid),
+      limit(20)
+    );
+    const unsub = onSnapshot(
+      callsQuery,
+      (snap) => {
+        const now = Date.now();
+        snap.docChanges().forEach((change) => {
+          if (change.type !== 'added' && change.type !== 'modified') return;
+          const d = change.doc.data() as {
+            callerUid?: string;
+            calleeUid?: string;
+            mode?: 'audio' | 'video';
+            status?: string;
+            expiresAtMs?: number;
+            callerName?: string;
+            callerPhoto?: string;
+          };
+          if (d.calleeUid !== user.uid) return;
+          if (d.status !== 'calling' && d.status !== 'ringing') return;
+          if (typeof d.expiresAtMs === 'number' && d.expiresAtMs <= now) return;
+          if (activeCallRef.current) return;
+
+          const callerUid = d.callerUid || '';
+          const peer = profilesMapRef.current[callerUid];
+          setActiveCall({
+            callId: change.doc.id,
+            peerUid: callerUid,
+            peerName: d.callerName || peer?.displayName || 'NEXORA User',
+            peerPhoto: d.callerPhoto || peer?.photoURL || '',
+            mode: d.mode === 'video' ? 'video' : 'audio',
+            direction: 'incoming',
+            phase: 'ringing',
+            durationSeconds: 0,
+            isMuted: false,
+            isCameraOff: d.mode !== 'video',
+            isSpeakerOn: true,
+            isScreenSharing: false,
+            facingMode: 'user',
+            minimized: false,
+            expiresAtMs: d.expiresAtMs,
+          });
+          sendWs({ type: 'call:ringing-ack', callId: change.doc.id, toUid: callerUid });
+          if (d.status === 'calling') {
+            updateDoc(doc(db, 'calls', change.doc.id), {
+              status: 'ringing',
+              ringingAtMs: Date.now(),
+              updatedAt: serverTimestamp(),
+            }).catch(() => {});
+          }
+        });
+      },
+      () => {}
+    );
+    return unsub;
+  }, [authReady, user, sendWs]);
 
   // Global music preview controller
   const stopTrackPreview = useCallback(() => {
@@ -1571,13 +2247,20 @@ export function NexoraProvider({ children }: { children: React.ReactNode }) {
         localStreamRef.current = stream;
         setLocalStream(stream);
 
+        const expiresAtMs = Date.now() + 45_000;
+        const callerDisplayName = (myProfile?.displayName || user.displayName || 'NEXORA Member').slice(0, 80);
+        const callerAvatarUrl = (myProfile?.photoURL || user.photoURL || '').slice(0, 1500);
+
         const callRef = await addDoc(collection(db, 'calls'), {
           callerUid: uid,
           calleeUid: peerUid,
           participants: [uid, peerUid],
           mode,
-          status: 'ringing',
+          status: 'calling',
           durationSeconds: 0,
+          expiresAtMs,
+          callerName: callerDisplayName,
+          callerPhoto: callerAvatarUrl,
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
@@ -1592,7 +2275,7 @@ export function NexoraProvider({ children }: { children: React.ReactNode }) {
           peerPhoto: peer?.photoURL,
           mode,
           direction: 'outgoing',
-          phase: 'ringing',
+          phase: 'calling',
           durationSeconds: 0,
           isMuted: false,
           isCameraOff: mode !== 'video',
@@ -1600,6 +2283,7 @@ export function NexoraProvider({ children }: { children: React.ReactNode }) {
           isScreenSharing: false,
           facingMode: 'user',
           minimized: false,
+          expiresAtMs,
         });
 
         sendWs({
@@ -1607,18 +2291,49 @@ export function NexoraProvider({ children }: { children: React.ReactNode }) {
           callId: callRef.id,
           toUid: peerUid,
           mode,
-          callerName: myProfile?.displayName || user.displayName || 'NEXORA Member',
-          callerPhoto: myProfile?.photoURL || user.photoURL || '',
+          callerName: callerDisplayName,
+          callerPhoto: callerAvatarUrl,
+          expiresAtMs,
         });
+
+        // Also register invitation via REST for offline reconnect delivery & high-priority FCM wakeup
+        inviteCallPeer({
+          callId: callRef.id,
+          calleeUid: peerUid,
+          mode,
+          callerName: callerDisplayName,
+          callerPhoto: callerAvatarUrl,
+          expiresAtMs,
+        }).then((invRes) => {
+          const cur = activeCallRef.current;
+          if (!cur || cur.callId !== callRef.id) return;
+          if (!invRes.calleeOnline && cur.phase === 'calling') {
+            setActiveCall((prev) =>
+              prev && prev.callId === callRef.id && prev.phase === 'calling'
+                ? {
+                    ...prev,
+                    statusNote: invRes.fcmSentCount > 0 ? 'Push sent · Waiting for answer...' : 'Peer offline · Waiting to connect...',
+                  }
+                : prev
+            );
+          }
+        }).catch(() => {});
 
         if (ringTimeoutRef.current) window.clearTimeout(ringTimeoutRef.current);
         ringTimeoutRef.current = window.setTimeout(() => {
           const curCall = activeCallRef.current;
-          if (!curCall || curCall.callId !== callRef.id || curCall.phase !== 'ringing') return;
+          if (
+            !curCall ||
+            curCall.callId !== callRef.id ||
+            (curCall.phase !== 'calling' && curCall.phase !== 'ringing')
+          ) {
+            return;
+          }
           sendWs({ type: 'call:end', callId: callRef.id, toUid: peerUid });
           updateDoc(doc(db, 'calls', callRef.id), {
             status: 'missed',
             durationSeconds: 0,
+            endedAtMs: Date.now(),
             mode,
             updatedAt: serverTimestamp(),
           }).catch(() => {});
@@ -1627,7 +2342,7 @@ export function NexoraProvider({ children }: { children: React.ReactNode }) {
             actorUid: uid,
             kind: 'missed_call',
             title: `Missed ${mode} call`,
-            body: `You missed a ${mode} call from ${myProfile?.displayName || 'a NEXORA member'}.`,
+            body: `You missed a ${mode} call from ${callerDisplayName}.`,
             targetId: callRef.id.slice(0, 128),
             isRead: false,
             createdAt: serverTimestamp(),
@@ -1635,7 +2350,7 @@ export function NexoraProvider({ children }: { children: React.ReactNode }) {
           cleanupCallMedia();
           setActiveCall(null);
           showToast('No answer (missed call logged).', 'info');
-        }, 35000);
+        }, 45000);
       } catch (err) {
         cleanupCallMedia();
         showToast(
@@ -1650,6 +2365,7 @@ export function NexoraProvider({ children }: { children: React.ReactNode }) {
   const acceptCall = useCallback(async () => {
     const current = activeCallRef.current;
     if (!current || !uid) return;
+    stopCallAudio();
     if (ringTimeoutRef.current) {
       window.clearTimeout(ringTimeoutRef.current);
       ringTimeoutRef.current = null;
@@ -1665,12 +2381,20 @@ export function NexoraProvider({ children }: { children: React.ReactNode }) {
       stream.getTracks().forEach((track) => pc.addTrack(track, stream));
       setActiveCall((prev) => (prev ? { ...prev, phase: 'connecting' } : null));
       sendWs({ type: 'call:accept', callId: current.callId, toUid: current.peerUid });
+      updateDoc(doc(db, 'calls', current.callId), {
+        answeredAtMs: Date.now(),
+        updatedAt: serverTimestamp(),
+      }).catch(() => {});
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Unable to access microphone/camera.', 'error');
       const cur = activeCallRef.current;
       if (cur) {
         sendWs({ type: 'call:decline', callId: cur.callId, toUid: cur.peerUid });
-        updateDoc(doc(db, 'calls', cur.callId), { status: 'declined', updatedAt: serverTimestamp() }).catch(() => {});
+        updateDoc(doc(db, 'calls', cur.callId), {
+          status: 'rejected',
+          endedAtMs: Date.now(),
+          updatedAt: serverTimestamp(),
+        }).catch(() => {});
         cleanupCallMedia();
         setActiveCall(null);
       }
@@ -1678,23 +2402,31 @@ export function NexoraProvider({ children }: { children: React.ReactNode }) {
   }, [cleanupCallMedia, createPeerConnection, sendWs, showToast, uid]);
 
   const endCall = useCallback(
-    async (reason: 'ended' | 'missed' | 'declined' = 'ended') => {
+    async (reason: 'ended' | 'missed' | 'declined' | 'rejected' = 'ended') => {
       const current = activeCallRef.current;
       if (!current) return;
+      stopCallAudio();
       if (ringTimeoutRef.current) {
         window.clearTimeout(ringTimeoutRef.current);
         ringTimeoutRef.current = null;
       }
       sendWs({
-        type: reason === 'declined' ? 'call:decline' : 'call:end',
+        type: reason === 'declined' || reason === 'rejected' ? 'call:decline' : 'call:end',
         callId: current.callId,
         toUid: current.peerUid,
       });
       const finalStatus =
-        current.phase === 'connected' ? 'ended' : reason === 'declined' ? 'declined' : 'missed';
+        current.phase === 'connected'
+          ? 'ended'
+          : reason === 'rejected'
+          ? 'rejected'
+          : reason === 'declined'
+          ? 'declined'
+          : 'missed';
       updateDoc(doc(db, 'calls', current.callId), {
         status: finalStatus,
         durationSeconds: current.durationSeconds,
+        endedAtMs: Date.now(),
         mode: current.mode,
         updatedAt: serverTimestamp(),
       }).catch(() => {});
@@ -1723,7 +2455,7 @@ export function NexoraProvider({ children }: { children: React.ReactNode }) {
   );
 
   const declineCall = useCallback(async () => {
-    await endCall('declined');
+    await endCall('rejected');
   }, [endCall]);
 
   const toggleCallMute = useCallback(() => {
@@ -2096,26 +2828,61 @@ export function NexoraProvider({ children }: { children: React.ReactNode }) {
     [sendWs, showToast, uid]
   );
 
-  // Notification helper
+  // Notification helper (writes to Firestore first, then sends real-time WS + optional FCM push)
   const createNotification = useCallback(
-    async (recipientUid: string, kind: string, title: string, body = '', targetId = '') => {
+    async (
+      recipientUid: string,
+      kind: string,
+      title: string,
+      body = '',
+      targetId = '',
+      opts?: { actionUrl?: string; dedupeKey?: string }
+    ) => {
       if (!uid || !recipientUid || recipientUid === uid) return;
+      const category = mapKindToCategory(kind);
+      const actorName = (ownProfile?.displayName || auth.currentUser?.displayName || 'NEXORA Member').slice(0, 80);
+      const actorPhoto = (ownProfile?.photoURL || '').slice(0, 1500);
+      const actionUrl = (
+        opts?.actionUrl || buildNotificationActionUrl({ kind, targetId, actorUid: uid, category })
+      ).slice(0, 300);
+      const dedupeKey = (opts?.dedupeKey || `${category}:${uid}:${targetId || recipientUid}:${Math.floor(Date.now() / 5000)}`).slice(0, 160);
+
       try {
-        await addDoc(collection(db, 'notifications'), {
+        const ref = await addDoc(collection(db, 'notifications'), {
           recipientUid,
           actorUid: uid,
+          actorName,
+          ...(actorPhoto ? { actorPhoto } : {}),
           kind: kind.slice(0, 40),
+          category,
           title: title.slice(0, 120),
-          body: body.slice(0, 240),
+          body: body.slice(0, 500),
           targetId: targetId.slice(0, 128),
+          dedupeKey,
+          actionUrl,
           isRead: false,
           createdAt: serverTimestamp(),
         });
+
+        // Relay instant WebSocket / FCM notification only after confirmed Firestore persistence
+        void dispatchRichNotificationPush({
+          recipientUid,
+          category,
+          kind: kind.slice(0, 40),
+          title: title.slice(0, 120),
+          body: body.slice(0, 500),
+          actorName,
+          actorPhoto,
+          targetId: targetId.slice(0, 128),
+          dedupeKey: `notif:${ref.id}`,
+          actionUrl,
+          notificationId: ref.id,
+        }).catch(() => {});
       } catch {
         // non-blocking notification write
       }
     },
-    [uid]
+    [ownProfile?.displayName, ownProfile?.photoURL, uid]
   );
 
   // Friendship graph helpers (STRICTLY Facebook-style mutual friends — NO followers)
@@ -2429,7 +3196,8 @@ export function NexoraProvider({ children }: { children: React.ReactNode }) {
           createdBy: uid,
           lastMessageText: '',
           lastMessageSenderUid: '',
-          theme: 'purple',
+          theme: myPrivate?.defaultChatTheme || 'classic_minimal',
+          accentColor: myPrivate?.defaultAccentColor || 'purple',
           disappearingSeconds: 0,
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
@@ -2437,91 +3205,187 @@ export function NexoraProvider({ children }: { children: React.ReactNode }) {
       }
       return convId;
     },
-    [blocks, ensureProfilesLoaded, getFriendshipStatus, uid]
+    [blocks, ensureProfilesLoaded, getFriendshipStatus, myPrivate?.defaultAccentColor, myPrivate?.defaultChatTheme, uid]
   );
 
   const toggleDarkMode = useCallback(() => setDarkMode((d) => !d), []);
 
-  const value: NexoraContextValue = {
-    user,
-    authReady,
-    isAdmin,
-    myProfile,
-    profileStatus,
-    profileError,
-    firestorePermissionError,
-    ensureMyProfile,
-    saveMyProfilePatch,
-    retryFirestore,
-    myPrivate,
-    profilesMap,
-    profilesList,
-    ensureProfilesLoaded,
-    friendships,
-    friendRequests,
-    blocks,
-    notifications,
-    unreadNotifications,
-    conversations,
-    unreadMessagesCount,
-    setActiveOpenConversationId,
-    enableWebPush,
-    bookmarks,
-    notes,
-    onlineUids,
-    lastSeenMap,
-    wsConnected,
-    typingByConv,
-    darkMode,
-    toggleDarkMode,
-    sessionSeconds,
-    toast,
-    showToast,
-    emailVerified,
-    signInWithGoogle,
-    signInWithEmail,
-    signUpWithEmail,
-    sendPasswordReset,
-    resendVerificationEmail,
-    refreshAuthUser,
-    changePassword,
-    checkUsernameAvailable,
-    setPendingSignupProfile,
-    updatePrivateAccount,
-    logout,
-    sendTyping,
-    updatePresenceVisibility,
-    getFriendshipStatus,
-    getFriendUids,
-    getMutualFriendUids,
-    sendFriendRequest,
-    cancelFriendRequest,
-    acceptFriendRequest,
-    rejectFriendRequest,
-    removeFriend,
-    blockUser,
-    unblockUser,
-    createNotification,
-    openDirectConversation,
-    playingTrack,
-    isTrackPlaying,
-    playTrackPreview,
-    stopTrackPreview,
-    activeCall,
-    localStream,
-    remoteStream,
-    startCall,
-    acceptCall,
-    declineCall,
-    endCall,
-    toggleCallMute,
-    toggleCallCamera,
-    toggleCallSpeaker,
-    switchCallCamera,
-    toggleScreenShare,
-    upgradeCallToVideo,
-    setCallMinimized,
-  };
+  const value: NexoraContextValue = useMemo(
+    () => ({
+      user,
+      authReady,
+      isAdmin,
+      myProfile,
+      profileStatus,
+      profileError,
+      firestorePermissionError,
+      ensureMyProfile,
+      saveMyProfilePatch,
+      retryFirestore,
+      myPrivate,
+      profilesMap,
+      profilesList,
+      ensureProfilesLoaded,
+      friendships,
+      friendRequests,
+      blocks,
+      notifications,
+      unreadNotifications,
+      conversations,
+      unreadMessagesCount,
+      setActiveOpenConversationId,
+      enableWebPush,
+      bookmarks,
+      notes,
+      onlineUids,
+      lastSeenMap,
+      wsConnected,
+      typingByConv,
+      darkMode,
+      toggleDarkMode,
+      sessionStartMs,
+      activeNotifBanner,
+      dismissNotifBanner,
+      markNotificationRead,
+      triggerTestNotification,
+      updateNotificationPreferences,
+      toast,
+      showToast,
+      emailVerified,
+      signInWithGoogle,
+      signInWithEmail,
+      signUpWithEmail,
+      sendPasswordReset,
+      resendVerificationEmail,
+      refreshAuthUser,
+      changePassword,
+      checkUsernameAvailable,
+      setPendingSignupProfile,
+      updatePrivateAccount,
+      logout,
+      sendTyping,
+      updatePresenceVisibility,
+      getFriendshipStatus,
+      getFriendUids,
+      getMutualFriendUids,
+      sendFriendRequest,
+      cancelFriendRequest,
+      acceptFriendRequest,
+      rejectFriendRequest,
+      removeFriend,
+      blockUser,
+      unblockUser,
+      createNotification,
+      openDirectConversation,
+      playingTrack,
+      isTrackPlaying,
+      playTrackPreview,
+      stopTrackPreview,
+      activeCall,
+      localStream,
+      remoteStream,
+      startCall,
+      acceptCall,
+      declineCall,
+      endCall,
+      toggleCallMute,
+      toggleCallCamera,
+      toggleCallSpeaker,
+      switchCallCamera,
+      toggleScreenShare,
+      upgradeCallToVideo,
+      setCallMinimized,
+      twoFactorConfig,
+      twoFactorVerifiedThisSession,
+      setTwoFactorVerifiedThisSession,
+    }),
+    [
+      acceptCall,
+      acceptFriendRequest,
+      activeCall,
+      activeNotifBanner,
+      authReady,
+      blockUser,
+      blocks,
+      bookmarks,
+      cancelFriendRequest,
+      changePassword,
+      checkUsernameAvailable,
+      conversations,
+      createNotification,
+      darkMode,
+      declineCall,
+      dismissNotifBanner,
+      emailVerified,
+      enableWebPush,
+      endCall,
+      ensureMyProfile,
+      ensureProfilesLoaded,
+      firestorePermissionError,
+      friendRequests,
+      friendships,
+      getFriendUids,
+      getFriendshipStatus,
+      getMutualFriendUids,
+      isAdmin,
+      isTrackPlaying,
+      lastSeenMap,
+      localStream,
+      logout,
+      markNotificationRead,
+      myPrivate,
+      myProfile,
+      notes,
+      notifications,
+      onlineUids,
+      openDirectConversation,
+      playTrackPreview,
+      playingTrack,
+      profileError,
+      profileStatus,
+      profilesList,
+      profilesMap,
+      refreshAuthUser,
+      rejectFriendRequest,
+      remoteStream,
+      removeFriend,
+      resendVerificationEmail,
+      retryFirestore,
+      saveMyProfilePatch,
+      sendFriendRequest,
+      sendPasswordReset,
+      sendTyping,
+      sessionStartMs,
+      setActiveOpenConversationId,
+      setCallMinimized,
+      setPendingSignupProfile,
+      showToast,
+      signInWithEmail,
+      signInWithGoogle,
+      signUpWithEmail,
+      startCall,
+      stopTrackPreview,
+      switchCallCamera,
+      toast,
+      toggleCallCamera,
+      toggleCallMute,
+      toggleCallSpeaker,
+      toggleDarkMode,
+      toggleScreenShare,
+      triggerTestNotification,
+      twoFactorConfig,
+      twoFactorVerifiedThisSession,
+      unblockUser,
+      unreadMessagesCount,
+      unreadNotifications,
+      updateNotificationPreferences,
+      updatePresenceVisibility,
+      updatePrivateAccount,
+      upgradeCallToVideo,
+      user,
+      wsConnected,
+    ]
+  );
 
   return <NexoraContext.Provider value={value}>{children}</NexoraContext.Provider>;
 }

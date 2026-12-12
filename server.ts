@@ -4,6 +4,7 @@ import http from 'http';
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
+import zlib from 'zlib';
 import multer from 'multer';
 import { WebSocketServer, WebSocket } from 'ws';
 import { createRemoteJWKSet, jwtVerify } from 'jose';
@@ -20,6 +21,14 @@ import {
   type AiKnowledgeEntry,
   type NormalizedAiError,
 } from './server/aiEngine.ts';
+import {
+  buildOtpAuthUri,
+  generateBackupRecoveryCodes,
+  generateTotpSecret,
+  summarizeUserAgent,
+  verifyBackupRecoveryCode,
+  verifyTotpCode,
+} from './server/security2fa.ts';
 import { registerGlobalRoutes } from './server/globalRoutes.ts';
 
 const PORT = 3000;
@@ -222,11 +231,90 @@ function sendToUser(uid: string, data: Record<string, unknown>) {
   return sent;
 }
 
+interface PendingCallInvite {
+  callId: string;
+  callerUid: string;
+  calleeUid: string;
+  mode: 'audio' | 'video';
+  callerName: string;
+  callerPhoto: string;
+  expiresAtMs: number;
+  ackedRinging: boolean;
+}
+
+const pendingCallInvites = new Map<string, PendingCallInvite>();
+const recentPushDedupeMap = new Map<string, number>();
+
+function isDuplicateServerPush(key: string, ttlMs = 15_000): boolean {
+  if (!key) return false;
+  const now = Date.now();
+  if (recentPushDedupeMap.size > 500) {
+    for (const [k, exp] of recentPushDedupeMap.entries()) {
+      if (exp <= now) recentPushDedupeMap.delete(k);
+    }
+  }
+  const existingExp = recentPushDedupeMap.get(key);
+  if (existingExp && existingExp > now) return true;
+  recentPushDedupeMap.set(key, now + ttlMs);
+  return false;
+}
+
+const VALID_NOTIF_CHANNELS: Record<string, string> = {
+  messages: 'nexora_messages',
+  voice_calls: 'nexora_voice_calls',
+  video_calls: 'nexora_video_calls',
+  friend_requests: 'nexora_friend_requests',
+  friend_accepted: 'nexora_friend_accepted',
+  comments: 'nexora_comments',
+  likes: 'nexora_likes',
+  mentions: 'nexora_mentions',
+  story_replies: 'nexora_story_replies',
+  general: 'nexora_general',
+};
+
+function pruneExpiredCallInvites(now = Date.now()) {
+  for (const [id, inv] of pendingCallInvites.entries()) {
+    if (inv.expiresAtMs <= now) {
+      pendingCallInvites.delete(id);
+    }
+  }
+}
+
 // Official AI assistant is configured inside /server/aiEngine.ts (OpenAI ChatGPT + Verified NEXORA KB)
 
 async function startServer() {
   const app = express();
+  app.disable('x-powered-by');
   const server = http.createServer(app);
+
+  // Fast gzip compression for non-streaming JSON responses > 1KB
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    const acceptEnc = String(req.headers['accept-encoding'] || '');
+    if (!acceptEnc.includes('gzip') || req.path === '/api/ai/stream') {
+      next();
+      return;
+    }
+    const origJson = res.json.bind(res);
+    res.json = ((body: unknown) => {
+      if (res.headersSent) return origJson(body);
+      const serialized = JSON.stringify(body);
+      if (!serialized || Buffer.byteLength(serialized) < 1024) {
+        return origJson(body);
+      }
+      zlib.gzip(Buffer.from(serialized, 'utf8'), (err, compressed) => {
+        if (err || res.headersSent) {
+          if (!res.headersSent) origJson(body);
+          return;
+        }
+        res.setHeader('Content-Type', 'application/json; charset=utf-8');
+        res.setHeader('Content-Encoding', 'gzip');
+        res.setHeader('Vary', 'Accept-Encoding');
+        res.send(compressed);
+      });
+      return res;
+    }) as Response['json'];
+    next();
+  });
 
   app.use(express.json({ limit: '10mb' }));
 
@@ -304,12 +392,18 @@ async function startServer() {
     res.json({ ok: true, iceServers, turnConfigured: Boolean(turnUrl) });
   });
 
-  // Server-side message notification dispatch (WebSocket real-time alert + optional FCM push)
+  // Server-side message notification dispatch (WebSocket real-time alert + rich FCM channel payload)
   app.post('/api/messages/notify', requireAuth, async (req: AuthedRequest, res: Response) => {
     const senderUid = req.user!.uid;
     const conversationId = String(req.body?.conversationId || '').trim().slice(0, 160);
     const senderName = String(req.body?.senderName || 'NEXORA Member').trim().slice(0, 80);
-    const previewText = String(req.body?.previewText || 'Sent you a message').trim().slice(0, 200);
+    const senderPhoto = String(req.body?.senderPhoto || '').trim().slice(0, 1500);
+    const previewText = String(req.body?.previewText || 'Sent you a message').trim().slice(0, 320);
+    const dedupeKey = String(req.body?.dedupeKey || '').trim().slice(0, 160);
+    const actionUrl =
+      String(req.body?.actionUrl || `/?view=message&convId=${encodeURIComponent(conversationId)}`)
+        .trim()
+        .slice(0, 300);
     const rawRecipients = Array.isArray(req.body?.recipientUids) ? req.body.recipientUids : [];
     const recipientUids = rawRecipients
       .filter((x: unknown): x is string => typeof x === 'string' && x.length > 0 && x !== senderUid)
@@ -322,12 +416,19 @@ async function startServer() {
 
     const realtimeDeliveredUids: string[] = [];
     for (const targetUid of recipientUids) {
+      if (dedupeKey && isDuplicateServerPush(`msg:${dedupeKey}:${targetUid}`)) {
+        continue;
+      }
       const sent = sendToUser(targetUid, {
         type: 'message:notify',
+        category: 'messages',
         conversationId,
         fromUid: senderUid,
         senderName,
+        senderPhoto,
         previewText,
+        dedupeKey,
+        actionUrl,
         ts: Date.now(),
       });
       if (sent) realtimeDeliveredUids.push(targetUid);
@@ -342,6 +443,7 @@ async function startServer() {
 
     if (fcmServerKey && rawTokens.length > 0) {
       try {
+        const tag = dedupeKey ? `nexora-msg-${dedupeKey}` : `nexora-conv-${conversationId}`;
         const fcmRes = await fetch('https://fcm.googleapis.com/fcm/send', {
           method: 'POST',
           headers: {
@@ -350,15 +452,35 @@ async function startServer() {
           },
           body: JSON.stringify({
             registration_ids: rawTokens,
+            priority: 'high',
             notification: {
               title: senderName,
               body: previewText,
+              sound: 'default',
+              tag,
+              android_channel_id: 'nexora_messages',
+              ...(senderPhoto ? { image: senderPhoto, icon: senderPhoto } : {}),
+            },
+            android: {
+              priority: 'high',
+              notification: {
+                channel_id: 'nexora_messages',
+                sound: 'default',
+                tag,
+                ...(senderPhoto ? { image: senderPhoto } : {}),
+              },
             },
             data: {
+              type: 'message',
+              category: 'messages',
               conversationId,
               senderUid,
+              senderName,
+              senderPhoto,
               title: senderName,
               body: previewText,
+              actionUrl,
+              dedupeKey,
             },
           }),
           signal: AbortSignal.timeout(6000),
@@ -377,6 +499,232 @@ async function startServer() {
       realtimeDeliveredUids,
       fcmConfigured: Boolean(fcmServerKey),
       fcmSentCount,
+    });
+  });
+
+  // Generic rich real-time notification relay across all 10 categories (WebSocket + optional FCM channel)
+  app.post('/api/notifications/push', requireAuth, async (req: AuthedRequest, res: Response) => {
+    const actorUid = req.user!.uid;
+    const recipientUid = String(req.body?.recipientUid || '').trim().slice(0, 128);
+    const rawCat = String(req.body?.category || 'general').trim();
+    const category = rawCat in VALID_NOTIF_CHANNELS ? rawCat : 'general';
+    const channelId = VALID_NOTIF_CHANNELS[category];
+    const kind = String(req.body?.kind || 'general').trim().slice(0, 40);
+    const title = String(req.body?.title || 'NEXORA').trim().slice(0, 120);
+    const body = String(req.body?.body || '').trim().slice(0, 500);
+    const actorName = String(req.body?.actorName || 'NEXORA Member').trim().slice(0, 80);
+    const actorPhoto = String(req.body?.actorPhoto || '').trim().slice(0, 1500);
+    const targetId = String(req.body?.targetId || '').trim().slice(0, 128);
+    const dedupeKey = String(req.body?.dedupeKey || '').trim().slice(0, 160);
+    const actionUrl = String(req.body?.actionUrl || '/?view=notifications').trim().slice(0, 300);
+    const notificationId = String(req.body?.notificationId || '').trim().slice(0, 128);
+
+    if (!recipientUid || recipientUid === actorUid || !title) {
+      res.status(400).json({ ok: false, error: 'Valid recipientUid and title are required.' });
+      return;
+    }
+
+    if (dedupeKey && isDuplicateServerPush(`app:${dedupeKey}:${recipientUid}`)) {
+      res.json({ ok: true, deduplicated: true, wsDelivered: false, fcmConfigured: Boolean(process.env.FCM_SERVER_KEY), fcmSentCount: 0 });
+      return;
+    }
+
+    const wsDelivered = sendToUser(recipientUid, {
+      type: 'app:notify',
+      notificationId,
+      category,
+      kind,
+      actorUid,
+      actorName,
+      actorPhoto,
+      title,
+      body,
+      targetId,
+      dedupeKey,
+      actionUrl,
+      ts: Date.now(),
+    });
+
+    const fcmServerKey = process.env.FCM_SERVER_KEY;
+    const rawTokens = Array.isArray(req.body?.fcmTokens)
+      ? req.body.fcmTokens.filter((t: unknown): t is string => typeof t === 'string' && t.length > 20).slice(0, 20)
+      : [];
+    let fcmSentCount = 0;
+
+    if (fcmServerKey && rawTokens.length > 0) {
+      try {
+        const tag = dedupeKey ? `nexora-${dedupeKey}` : `nexora-${category}-${actorUid}`;
+        const fcmRes = await fetch('https://fcm.googleapis.com/fcm/send', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `key=${fcmServerKey}`,
+          },
+          body: JSON.stringify({
+            registration_ids: rawTokens,
+            priority: category === 'voice_calls' || category === 'video_calls' || category === 'messages' ? 'high' : 'normal',
+            notification: {
+              title,
+              body,
+              sound: 'default',
+              tag,
+              android_channel_id: channelId,
+              ...(actorPhoto ? { image: actorPhoto, icon: actorPhoto } : {}),
+            },
+            android: {
+              priority: category === 'voice_calls' || category === 'video_calls' || category === 'messages' ? 'high' : 'normal',
+              notification: {
+                channel_id: channelId,
+                sound: 'default',
+                tag,
+                ...(actorPhoto ? { image: actorPhoto } : {}),
+              },
+            },
+            data: {
+              type: kind,
+              category,
+              notificationId,
+              actorUid,
+              actorName,
+              actorPhoto,
+              title,
+              body,
+              targetId,
+              dedupeKey,
+              actionUrl,
+            },
+          }),
+          signal: AbortSignal.timeout(6000),
+        });
+        if (fcmRes.ok) {
+          const fcmJson = (await fcmRes.json()) as { success?: number };
+          fcmSentCount = Number(fcmJson.success || 0);
+        }
+      } catch {
+        // Non-fatal external push error
+      }
+    }
+
+    res.json({
+      ok: true,
+      wsDelivered,
+      fcmConfigured: Boolean(fcmServerKey),
+      fcmSentCount,
+    });
+  });
+
+  // Server-side call invitation relay (queues invitation for offline wakeup + optional FCM high-priority push)
+  app.post('/api/calls/invite', requireAuth, async (req: AuthedRequest, res: Response) => {
+    const callerUid = req.user!.uid;
+    const callId = String(req.body?.callId || '').trim().slice(0, 160);
+    const calleeUid = String(req.body?.calleeUid || '').trim().slice(0, 128);
+    const mode: 'audio' | 'video' = req.body?.mode === 'video' ? 'video' : 'audio';
+    const callerName = String(req.body?.callerName || 'NEXORA Member').trim().slice(0, 80);
+    const callerPhoto = String(req.body?.callerPhoto || '').trim().slice(0, 1500);
+    const requestedExpiry = Number(req.body?.expiresAtMs || 0);
+    const now = Date.now();
+    const expiresAtMs =
+      Number.isFinite(requestedExpiry) && requestedExpiry > now
+        ? Math.min(requestedExpiry, now + 120_000)
+        : now + 45_000;
+
+    if (!callId || !calleeUid || calleeUid === callerUid) {
+      res.status(400).json({ ok: false, error: 'Valid callId and calleeUid are required.' });
+      return;
+    }
+
+    pruneExpiredCallInvites(now);
+    const invite: PendingCallInvite = {
+      callId,
+      callerUid,
+      calleeUid,
+      mode,
+      callerName,
+      callerPhoto,
+      expiresAtMs,
+      ackedRinging: false,
+    };
+    pendingCallInvites.set(callId, invite);
+
+    const wsDelivered = sendToUser(calleeUid, {
+      type: 'call:ring',
+      callId,
+      fromUid: callerUid,
+      toUid: calleeUid,
+      mode,
+      callerName,
+      callerPhoto,
+      expiresAtMs,
+    });
+
+    const fcmServerKey = process.env.FCM_SERVER_KEY;
+    const rawTokens = Array.isArray(req.body?.fcmTokens)
+      ? req.body.fcmTokens.filter((t: unknown): t is string => typeof t === 'string' && t.length > 20).slice(0, 20)
+      : [];
+    let fcmSentCount = 0;
+
+    if (fcmServerKey && rawTokens.length > 0) {
+      try {
+        const channelId = mode === 'video' ? 'nexora_video_calls' : 'nexora_voice_calls';
+        const fcmRes = await fetch('https://fcm.googleapis.com/fcm/send', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `key=${fcmServerKey}`,
+          },
+          body: JSON.stringify({
+            registration_ids: rawTokens,
+            priority: 'high',
+            notification: {
+              title: `Incoming ${mode} call`,
+              body: `${callerName} is calling you on NEXORA`,
+              sound: 'default',
+              tag: `nexora-call-${callId}`,
+              android_channel_id: channelId,
+              ...(callerPhoto ? { image: callerPhoto, icon: callerPhoto } : {}),
+            },
+            android: {
+              priority: 'high',
+              notification: {
+                channel_id: channelId,
+                sound: 'default',
+                tag: `nexora-call-${callId}`,
+                ...(callerPhoto ? { image: callerPhoto } : {}),
+              },
+            },
+            data: {
+              type: 'incoming_call',
+              category: mode === 'video' ? 'video_calls' : 'voice_calls',
+              callId,
+              callerUid,
+              callerName,
+              callerPhoto,
+              mode,
+              expiresAtMs: String(expiresAtMs),
+              actionUrl: '/?view=message',
+            },
+          }),
+          signal: AbortSignal.timeout(6000),
+        });
+        if (fcmRes.ok) {
+          const fcmJson = (await fcmRes.json()) as { success?: number };
+          fcmSentCount = Number(fcmJson.success || 0);
+        }
+      } catch {
+        // Non-fatal push error
+      }
+    }
+
+    const calleeSockets = userSockets.get(calleeUid);
+    const calleeOnline = Boolean(calleeSockets && calleeSockets.size > 0);
+    res.json({
+      ok: true,
+      callId,
+      calleeOnline,
+      wsDelivered,
+      fcmConfigured: Boolean(fcmServerKey),
+      fcmSentCount,
+      expiresAtMs,
     });
   });
 
@@ -719,15 +1067,54 @@ async function startServer() {
 
   app.post('/api/ai/transcribe', requireAuth, async (req: AuthedRequest, res: Response) => {
     const uid = req.user?.uid || 'anon';
-    const audioBase64 = typeof req.body?.data === 'string' ? req.body.data : '';
-    const mimeType = typeof req.body?.mimeType === 'string' ? req.body.mimeType : 'audio/webm';
+    let audioBase64 = typeof req.body?.data === 'string' ? req.body.data : '';
+    let mimeType = typeof req.body?.mimeType === 'string' ? req.body.mimeType : 'audio/webm';
+    const uploadUrl = typeof req.body?.uploadUrl === 'string' ? req.body.uploadUrl.trim() : '';
     const language = typeof req.body?.language === 'string' ? req.body.language : 'auto';
     const prompt = typeof req.body?.prompt === 'string' ? req.body.prompt : undefined;
+
+    if (!audioBase64.trim() && uploadUrl) {
+      if (!uploadUrl.startsWith('/uploads/')) {
+        res.status(400).json({
+          ok: false,
+          error: 'Only local /uploads/ voice notes can be transcribed directly by URL.',
+          code: 'INVALID_UPLOAD_URL',
+          retryable: false,
+        });
+        return;
+      }
+      const rawName = uploadUrl.slice('/uploads/'.length).split('?')[0];
+      if (!/^[a-zA-Z0-9_.\-]+$/.test(rawName) || rawName.includes('..')) {
+        res.status(400).json({ ok: false, error: 'Invalid audio file name.', code: 'INVALID_AUDIO' });
+        return;
+      }
+      const resolved = path.resolve(UPLOADS_DIR, rawName);
+      if (!resolved.startsWith(UPLOADS_DIR + path.sep) || !fs.existsSync(resolved)) {
+        res.status(404).json({ ok: false, error: 'Voice note file not found on server.', code: 'AUDIO_NOT_FOUND' });
+        return;
+      }
+      const stat = fs.statSync(resolved);
+      if (stat.size > 8 * 1024 * 1024) {
+        res.status(400).json({ ok: false, error: 'Audio file exceeds 8 MB transcription limit.', code: 'INVALID_AUDIO' });
+        return;
+      }
+      const ext = path.extname(rawName).toLowerCase();
+      const extToMime: Record<string, string> = {
+        '.webm': 'audio/webm',
+        '.mp3': 'audio/mpeg',
+        '.m4a': 'audio/mp4',
+        '.ogg': 'audio/ogg',
+        '.wav': 'audio/wav',
+        '.flac': 'audio/flac',
+      };
+      mimeType = extToMime[ext] || mimeType;
+      audioBase64 = fs.readFileSync(resolved).toString('base64');
+    }
 
     if (!audioBase64.trim()) {
       res.status(400).json({
         ok: false,
-        error: 'Audio data is required.',
+        error: 'Audio data or voice note file is required.',
         code: 'INVALID_REQUEST',
         retryable: false,
       });
@@ -754,6 +1141,127 @@ async function startServer() {
         retryable: e.retryable ?? status >= 500,
       });
     }
+  });
+
+  // ==================== SECURITY CENTER: DEVICE INFO & RFC 6238 TOTP 2FA ====================
+  const twoFaAttempts = new Map<string, { count: number; resetAt: number }>();
+
+  app.get('/api/security/device-info', requireAuth, (req: AuthedRequest, res: Response) => {
+    const ua = String(req.headers['user-agent'] || '');
+    const summary = summarizeUserAgent(ua);
+    const forwarded = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '');
+    const rawIp = forwarded.split(',')[0].trim();
+    const maskedNetwork = rawIp
+      ? rawIp.includes('.')
+        ? rawIp.split('.').slice(0, 2).join('.') + '.x.x'
+        : rawIp.split(':').slice(0, 3).join(':') + '::'
+      : 'Local Session';
+
+    res.json({
+      ok: true,
+      browser: summary.browser,
+      os: summary.os,
+      deviceType: summary.deviceType,
+      label: summary.label,
+      networkMask: maskedNetwork,
+      checkedAtMs: Date.now(),
+    });
+  });
+
+  app.post('/api/security/2fa/generate', requireAuth, (req: AuthedRequest, res: Response) => {
+    const accountName = String(
+      req.body?.accountName || req.user?.email || `member-${req.user!.uid.slice(0, 8)}`
+    )
+      .trim()
+      .slice(0, 120);
+    const secret = generateTotpSecret(20);
+    const otpAuthUri = buildOtpAuthUri({ secret, accountName, issuer: 'NEXORA' });
+    const recoveryPairs = generateBackupRecoveryCodes(8);
+
+    res.json({
+      ok: true,
+      secret,
+      otpAuthUri,
+      issuer: 'NEXORA',
+      accountName,
+      recoveryCodes: recoveryPairs.map((p) => p.code),
+      recoveryHashes: recoveryPairs.map((p) => p.hash),
+    });
+  });
+
+  app.post('/api/security/2fa/verify', requireAuth, (req: AuthedRequest, res: Response) => {
+    const uid = req.user!.uid;
+    const now = Date.now();
+    const rate = twoFaAttempts.get(uid);
+    if (rate && rate.resetAt > now && rate.count >= 12) {
+      res.status(429).json({
+        ok: false,
+        verified: false,
+        error: 'Too many verification attempts. Please wait a few minutes and try again.',
+        code: 'TOO_MANY_ATTEMPTS',
+      });
+      return;
+    }
+
+    const secret = typeof req.body?.secret === 'string' ? req.body.secret.trim() : '';
+    const code = typeof req.body?.code === 'string' ? req.body.code.trim() : '';
+    const recoveryHashes = Array.isArray(req.body?.recoveryHashes)
+      ? req.body.recoveryHashes.filter((h: unknown): h is string => typeof h === 'string').slice(0, 20)
+      : [];
+
+    if (!code) {
+      res.status(400).json({
+        ok: false,
+        verified: false,
+        error: 'Enter a 6-digit authenticator code or an 8-character recovery code.',
+        code: 'CODE_REQUIRED',
+      });
+      return;
+    }
+
+    let verified = false;
+    let method: 'totp' | 'recovery' = 'totp';
+    let matchedHashIndex = -1;
+
+    if (secret && /^\d{6}$/.test(code.replace(/\s+/g, ''))) {
+      try {
+        verified = verifyTotpCode(secret, code, now, 1);
+        method = 'totp';
+      } catch {
+        verified = false;
+      }
+    }
+
+    if (!verified && recoveryHashes.length > 0) {
+      matchedHashIndex = verifyBackupRecoveryCode(code, recoveryHashes);
+      if (matchedHashIndex >= 0) {
+        verified = true;
+        method = 'recovery';
+      }
+    }
+
+    if (!verified) {
+      const nextCount = rate && rate.resetAt > now ? rate.count + 1 : 1;
+      twoFaAttempts.set(uid, {
+        count: nextCount,
+        resetAt: rate && rate.resetAt > now ? rate.resetAt : now + 5 * 60_000,
+      });
+      res.status(400).json({
+        ok: false,
+        verified: false,
+        error: 'Invalid verification or recovery code. Check your authenticator clock and try again.',
+        code: 'INVALID_2FA_CODE',
+      });
+      return;
+    }
+
+    twoFaAttempts.delete(uid);
+    res.json({
+      ok: true,
+      verified: true,
+      method,
+      matchedHashIndex,
+    });
   });
 
   app.get('/api/ai/knowledge', requireAuth, (_req: AuthedRequest, res: Response) => {
@@ -1352,6 +1860,25 @@ async function startServer() {
               })
             );
             broadcastPresence();
+            // Deliver any active pending call invitations if the user just came back online before expiry
+            const now = Date.now();
+            pruneExpiredCallInvites(now);
+            for (const inv of pendingCallInvites.values()) {
+              if (inv.calleeUid === authedUid && inv.expiresAtMs > now && ws.readyState === WebSocket.OPEN) {
+                ws.send(
+                  JSON.stringify({
+                    type: 'call:ring',
+                    callId: inv.callId,
+                    fromUid: inv.callerUid,
+                    toUid: inv.calleeUid,
+                    mode: inv.mode,
+                    callerName: inv.callerName,
+                    callerPhoto: inv.callerPhoto,
+                    expiresAtMs: inv.expiresAtMs,
+                  })
+                );
+              }
+            }
           } catch {
             ws.send(JSON.stringify({ type: 'auth:error', error: 'Invalid token' }));
             ws.close(4001, 'Unauthorized');
@@ -1442,11 +1969,13 @@ async function startServer() {
           return;
         }
 
-        // WebRTC Call Signaling relay (1:1 audio & video)
+        // WebRTC Call Signaling relay (1:1 audio & video, supports offline queued invites & ringing ack)
         if (
           type === 'call:ring' ||
+          type === 'call:ringing-ack' ||
           type === 'call:accept' ||
           type === 'call:decline' ||
+          type === 'call:reject' ||
           type === 'call:offer' ||
           type === 'call:answer' ||
           type === 'call:ice' ||
@@ -1454,7 +1983,32 @@ async function startServer() {
           type === 'call:upgrade-video'
         ) {
           const toUid = String(msg.toUid || '');
+          const callId = String(msg.callId || '');
           if (!toUid || toUid === authedUid) return;
+
+          if (type === 'call:ring' && callId) {
+            const now = Date.now();
+            const exp = Number(msg.expiresAtMs || 0);
+            pendingCallInvites.set(callId, {
+              callId,
+              callerUid: authedUid,
+              calleeUid: toUid,
+              mode: msg.mode === 'video' ? 'video' : 'audio',
+              callerName: String(msg.callerName || 'NEXORA Member').slice(0, 80),
+              callerPhoto: String(msg.callerPhoto || '').slice(0, 1500),
+              expiresAtMs: Number.isFinite(exp) && exp > now ? Math.min(exp, now + 120_000) : now + 45_000,
+              ackedRinging: false,
+            });
+          } else if (type === 'call:ringing-ack' && callId) {
+            const inv = pendingCallInvites.get(callId);
+            if (inv) inv.ackedRinging = true;
+          } else if (
+            (type === 'call:accept' || type === 'call:decline' || type === 'call:reject' || type === 'call:end') &&
+            callId
+          ) {
+            pendingCallInvites.delete(callId);
+          }
+
           const delivered = sendToUser(toUid, {
             ...msg,
             fromUid: authedUid,
@@ -1462,9 +2016,11 @@ async function startServer() {
           if (type === 'call:ring' && !delivered) {
             ws.send(
               JSON.stringify({
-                type: 'call:unavailable',
-                callId: String(msg.callId || ''),
+                type: 'call:queued',
+                callId,
                 toUid,
+                calleeOnline: false,
+                expiresAtMs: Number(msg.expiresAtMs || Date.now() + 45_000),
               })
             );
           }

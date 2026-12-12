@@ -16,6 +16,10 @@
     -webkit-tap-highlight-color: transparent;
   }
 
+  button, a, [role="button"], input, select, textarea, label {
+    touch-action: manipulation;
+  }
+
   h1, h2, h3, h4, .font-display {
     font-family: var(--font-display);
   }

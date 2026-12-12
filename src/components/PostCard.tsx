@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import {
   Heart,
   MessageCircle,
@@ -20,6 +20,8 @@ import {
   ChevronRight,
   Download,
   X,
+  Folder,
+  FolderPlus,
 } from 'lucide-react';
 import {
   doc,
@@ -28,9 +30,11 @@ import {
   updateDoc,
   addDoc,
   getDoc,
+  getDocs,
   collection,
   onSnapshot,
   query,
+  where,
   limit,
   serverTimestamp,
   increment,
@@ -38,9 +42,10 @@ import {
 } from 'firebase/firestore';
 import { db, formatFirestoreError, formatRelativeTime, handleFirestoreError, isSafeUrl, OperationType } from '../lib/firebase';
 import { callNexoraChatGpt } from '../lib/api';
+import { safeParseVaultJson, type SavedCollectionPayload } from '../lib/security';
 import { useNexora } from '../context/NexoraContext';
 import { Avatar, VerifiedBadge } from './Avatar';
-import type { CommentDoc, PostDoc } from '../types';
+import type { CommentDoc, PostDoc, ReportCategory } from '../types';
 
 interface PostCardProps {
   post: PostDoc;
@@ -48,7 +53,10 @@ interface PostCardProps {
   onShareToMessage?: (post: PostDoc) => void;
 }
 
-export function PostCard({ post, onOpenProfile, onShareToMessage }: PostCardProps) {
+// Fast in-memory cache of like checks per session to eliminate N+1 Firestore reads on tab switches
+const likedStatusCache = new Map<string, boolean>();
+
+export const PostCard = memo(function PostCard({ post, onOpenProfile, onShareToMessage }: PostCardProps) {
   const {
     user,
     myProfile,
@@ -68,7 +76,8 @@ export function PostCard({ post, onOpenProfile, onShareToMessage }: PostCardProp
   const bookmarkId = `${myUid}__${post.id}`;
   const isSaved = bookmarks.some((b) => b.id === bookmarkId);
 
-  const [liked, setLiked] = useState(false);
+  const likeCacheKey = `${myUid}__${post.id}`;
+  const [liked, setLiked] = useState<boolean>(() => likedStatusCache.get(likeCacheKey) ?? false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [editing, setEditing] = useState(false);
   const [editCaption, setEditCaption] = useState(post.caption);
@@ -81,14 +90,38 @@ export function PostCard({ post, onOpenProfile, onShareToMessage }: PostCardProp
   const [translated, setTranslated] = useState<string | null>(null);
   const [translating, setTranslating] = useState(false);
   const [reportOpen, setReportOpen] = useState(false);
+  const [reportCategory, setReportCategory] = useState<ReportCategory>('spam');
   const [reportReason, setReportReason] = useState('');
+  const [folderModalOpen, setFolderModalOpen] = useState(false);
+  const [savedFolders, setSavedFolders] = useState<string[]>(['Saved', 'Favorites', 'Inspiration']);
+  const [loadingFolders, setLoadingFolders] = useState(false);
+  const [newFolderName, setNewFolderName] = useState('');
+  const currentBookmark = bookmarks.find((b) => b.id === bookmarkId);
 
   useEffect(() => {
     if (!myUid) return;
+    if (likedStatusCache.has(likeCacheKey)) {
+      setLiked(likedStatusCache.get(likeCacheKey) === true);
+      return;
+    }
+    if ((post.likesCount || 0) === 0) {
+      likedStatusCache.set(likeCacheKey, false);
+      setLiked(false);
+      return;
+    }
+    let cancelled = false;
     getDoc(doc(db, 'posts', post.id, 'likes', myUid))
-      .then((snap) => setLiked(snap.exists()))
+      .then((snap) => {
+        if (cancelled) return;
+        const exists = snap.exists();
+        likedStatusCache.set(likeCacheKey, exists);
+        setLiked(exists);
+      })
       .catch(() => {});
-  }, [myUid, post.id]);
+    return () => {
+      cancelled = true;
+    };
+  }, [likeCacheKey, myUid, post.id, post.likesCount]);
 
   useEffect(() => {
     if (!commentsOpen) return;
@@ -132,12 +165,14 @@ export function PostCard({ post, onOpenProfile, onShareToMessage }: PostCardProp
     const prevLiked = liked;
     try {
       if (prevLiked) {
+        likedStatusCache.set(likeCacheKey, false);
         setLiked(false);
         await deleteDoc(likeRef);
         if (post.likesCount > 0) {
           await updateDoc(postRef, { likesCount: increment(-1), updatedAt: serverTimestamp() });
         }
       } else {
+        likedStatusCache.set(likeCacheKey, true);
         setLiked(true);
         const existingLike = await getDoc(likeRef);
         if (!existingLike.exists()) {
@@ -155,6 +190,7 @@ export function PostCard({ post, onOpenProfile, onShareToMessage }: PostCardProp
         }
       }
     } catch (err) {
+      likedStatusCache.set(likeCacheKey, prevLiked);
       setLiked(prevLiked);
       handleFirestoreError(err, OperationType.WRITE, `posts/${post.id}/likes/${myUid}`);
     } finally {
@@ -162,13 +198,14 @@ export function PostCard({ post, onOpenProfile, onShareToMessage }: PostCardProp
     }
   };
 
-  const toggleBookmark = async () => {
+  const toggleBookmark = async (targetCollection = 'Saved') => {
     if (!myUid || saveBusyRef.current) return;
     saveBusyRef.current = true;
     const bmRef = doc(db, 'bookmarks', bookmarkId);
     const postRef = doc(db, 'posts', post.id);
+    const cleanCollection = targetCollection.trim().slice(0, 60) || 'Saved';
     try {
-      if (isSaved) {
+      if (isSaved && cleanCollection === (currentBookmark?.collectionName || 'Saved') && !folderModalOpen) {
         await deleteDoc(bmRef);
         if (post.savesCount > 0) {
           await updateDoc(postRef, { savesCount: increment(-1), updatedAt: serverTimestamp() });
@@ -180,17 +217,69 @@ export function PostCard({ post, onOpenProfile, onShareToMessage }: PostCardProp
           await setDoc(bmRef, {
             uid: myUid,
             postId: post.id,
-            collectionName: 'Saved',
+            collectionName: cleanCollection,
             createdAt: serverTimestamp(),
           });
           await updateDoc(postRef, { savesCount: increment(1), updatedAt: serverTimestamp() });
+          showToast(`Saved to "${cleanCollection}".`, 'success');
+        } else {
+          await updateDoc(bmRef, { collectionName: cleanCollection });
+          showToast(`Moved bookmark to "${cleanCollection}".`, 'success');
         }
-        showToast('Saved to your bookmarks.', 'success');
       }
     } catch (err) {
       handleFirestoreError(err, OperationType.WRITE, `bookmarks/${bookmarkId}`);
     } finally {
       saveBusyRef.current = false;
+    }
+  };
+
+  const openSaveFolderPicker = async () => {
+    setFolderModalOpen(true);
+    if (!myUid) return;
+    setLoadingFolders(true);
+    try {
+      const snap = await getDocs(
+        query(collection(db, 'userVault', myUid, 'items'), where('kind', '==', 'saved_collection'), limit(30))
+      );
+      const customNames = snap.docs
+        .map((d) => safeParseVaultJson<SavedCollectionPayload | null>((d.data() as { payloadJson?: string }).payloadJson, null)?.name)
+        .filter((n): n is string => Boolean(n && n.trim()));
+      const existingBookmarkFolders = bookmarks
+        .map((b) => b.collectionName)
+        .filter((n): n is string => Boolean(n && n.trim()));
+      const merged = Array.from(new Set(['Saved', 'Favorites', 'Inspiration', ...customNames, ...existingBookmarkFolders]));
+      setSavedFolders(merged);
+    } catch {
+      // fallback to defaults
+    } finally {
+      setLoadingFolders(false);
+    }
+  };
+
+  const handleCreateFolderAndSave = async () => {
+    const clean = newFolderName.trim().slice(0, 50);
+    if (!clean || !myUid) return;
+    try {
+      const payload: SavedCollectionPayload = {
+        name: clean,
+        color: 'purple',
+        createdAtMs: Date.now(),
+      };
+      await addDoc(collection(db, 'userVault', myUid, 'items'), {
+        uid: myUid,
+        kind: 'saved_collection',
+        title: clean,
+        payloadJson: JSON.stringify(payload),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      setSavedFolders((prev) => Array.from(new Set([...prev, clean])));
+      setNewFolderName('');
+      await toggleBookmark(clean);
+      setFolderModalOpen(false);
+    } catch (err) {
+      showToast(formatFirestoreError(err).message, 'error');
     }
   };
 
@@ -321,6 +410,7 @@ export function PostCard({ post, onOpenProfile, onShareToMessage }: PostCardProp
         reporterUid: myUid,
         targetType: post.kind === 'reel' ? 'reel' : 'post',
         targetId: post.id,
+        category: reportCategory,
         reason: reportReason.trim().slice(0, 400),
         status: 'open',
         createdAt: serverTimestamp(),
@@ -328,6 +418,7 @@ export function PostCard({ post, onOpenProfile, onShareToMessage }: PostCardProp
       });
       setReportOpen(false);
       setReportReason('');
+      setReportCategory('spam');
       showToast('Report submitted for moderation review.', 'success');
     } catch (err) {
       handleFirestoreError(err, OperationType.CREATE, 'reports');
@@ -449,6 +540,16 @@ export function PostCard({ post, onOpenProfile, onShareToMessage }: PostCardProp
                   </button>
                 </>
               )}
+              <button
+                onClick={() => {
+                  setMenuOpen(false);
+                  void openSaveFolderPicker();
+                }}
+                className="w-full px-3.5 py-2 text-left hover:bg-zinc-100 dark:hover:bg-zinc-800 flex items-center gap-2"
+              >
+                <Folder className="w-3.5 h-3.5 text-purple-600" />
+                <span>{isSaved ? 'Move to folder...' : 'Save to folder...'}</span>
+              </button>
               {post.caption && (
                 <button
                   onClick={() => {
@@ -570,12 +671,15 @@ export function PostCard({ post, onOpenProfile, onShareToMessage }: PostCardProp
               src={currentMedia}
               controls
               playsInline
+              preload="metadata"
               className={`w-full max-h-[540px] object-contain mx-auto ${filterClass}`}
             />
           ) : (
             <img
               src={currentMedia}
               alt={post.caption || 'Post media'}
+              loading="lazy"
+              decoding="async"
               referrerPolicy="no-referrer"
               onClick={() => setLightboxUrl(currentMedia)}
               className={`w-full max-h-[540px] object-cover cursor-zoom-in ${filterClass}`}
@@ -662,8 +766,9 @@ export function PostCard({ post, onOpenProfile, onShareToMessage }: PostCardProp
 
         <button
           type="button"
-          onClick={toggleBookmark}
+          onClick={() => void toggleBookmark(currentBookmark?.collectionName || 'Saved')}
           aria-label="Save post"
+          title={isSaved ? `Saved in ${currentBookmark?.collectionName || 'Saved'}` : 'Save post'}
           className={`min-h-[42px] min-w-[42px] shrink-0 rounded-xl flex items-center justify-center transition-colors cursor-pointer touch-manipulation ${
             isSaved
               ? 'text-purple-600 dark:text-purple-400 bg-purple-600/10'
@@ -775,19 +880,114 @@ export function PostCard({ post, onOpenProfile, onShareToMessage }: PostCardProp
         </div>
       )}
 
+      {/* Save to Folder Modal */}
+      {folderModalOpen && (
+        <div
+          onClick={() => setFolderModalOpen(false)}
+          className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-sm rounded-3xl bg-white dark:bg-[#131622] border border-zinc-200 dark:border-zinc-800 p-5 space-y-3"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="font-display font-bold text-base flex items-center gap-2">
+                <Folder className="w-4 h-4 text-purple-600" /> Save to Collection Folder
+              </h3>
+              <button onClick={() => setFolderModalOpen(false)} className="p-1.5 rounded-lg hover:bg-zinc-100 dark:hover:bg-zinc-800">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            {loadingFolders ? (
+              <p className="text-xs text-zinc-500 py-4 text-center">Loading folders...</p>
+            ) : (
+              <div className="space-y-1.5 max-h-52 overflow-y-auto">
+                {savedFolders.map((fname) => {
+                  const active = isSaved && (currentBookmark?.collectionName || 'Saved') === fname;
+                  return (
+                    <button
+                      key={fname}
+                      type="button"
+                      onClick={async () => {
+                        await toggleBookmark(fname);
+                        setFolderModalOpen(false);
+                      }}
+                      className={`w-full px-3 py-2.5 rounded-xl text-left text-xs font-semibold flex items-center justify-between ${
+                        active
+                          ? 'bg-purple-600/15 text-purple-700 dark:text-purple-300 border border-purple-500/40'
+                          : 'bg-zinc-100 dark:bg-zinc-900 hover:bg-zinc-200/70 dark:hover:bg-zinc-800'
+                      }`}
+                    >
+                      <span className="inline-flex items-center gap-2 truncate">
+                        <Folder className="w-3.5 h-3.5 shrink-0" /> {fname}
+                      </span>
+                      {active && <span className="text-[10px] font-bold">Current</span>}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+            <div className="pt-2 border-t border-zinc-200 dark:border-zinc-800 flex items-center gap-2">
+              <input
+                type="text"
+                value={newFolderName}
+                onChange={(e) => setNewFolderName(e.target.value)}
+                maxLength={50}
+                placeholder="New folder name..."
+                className="flex-1 min-w-0 px-3 py-2 rounded-xl bg-zinc-100 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-xs focus:outline-none"
+              />
+              <button
+                type="button"
+                disabled={!newFolderName.trim()}
+                onClick={() => void handleCreateFolderAndSave()}
+                className="px-3 py-2 rounded-xl nexora-gradient text-white text-xs font-semibold inline-flex items-center gap-1 disabled:opacity-50 shrink-0"
+              >
+                <FolderPlus className="w-3.5 h-3.5" /> Add
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Report Modal */}
       {reportOpen && (
         <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
           <div className="w-full max-w-md rounded-3xl bg-white dark:bg-[#131622] border border-zinc-200 dark:border-zinc-800 p-6">
             <h3 className="font-display font-bold text-lg mb-2">Report Post</h3>
             <p className="text-xs text-zinc-500 mb-3">
-              Explain why this content violates NEXORA community guidelines.
+              Select a category and explain why this content violates NEXORA community guidelines.
             </p>
+            <div className="mb-3 flex flex-wrap gap-1.5">
+              {(
+                [
+                  { id: 'spam', label: 'Spam' },
+                  { id: 'harassment', label: 'Harassment' },
+                  { id: 'hate_speech', label: 'Hate Speech' },
+                  { id: 'violence', label: 'Violence' },
+                  { id: 'scam', label: 'Scam / Fraud' },
+                  { id: 'misinformation', label: 'Misinformation' },
+                  { id: 'other', label: 'Other' },
+                ] as const
+              ).map((cat) => (
+                <button
+                  key={cat.id}
+                  type="button"
+                  onClick={() => setReportCategory(cat.id)}
+                  className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-colors ${
+                    reportCategory === cat.id
+                      ? 'bg-red-600 text-white border-red-600'
+                      : 'bg-zinc-100 dark:bg-zinc-900 border-zinc-200 dark:border-zinc-800 text-zinc-600 dark:text-zinc-300'
+                  }`}
+                >
+                  {cat.label}
+                </button>
+              ))}
+            </div>
             <textarea
               value={reportReason}
               onChange={(e) => setReportReason(e.target.value)}
               rows={3}
-              placeholder="Spam, harassment, inappropriate content..."
+              placeholder="Provide details for the moderation team..."
               className="w-full p-3 rounded-xl bg-zinc-100 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-sm focus:outline-none focus:ring-2 focus:ring-purple-500"
             />
             <div className="mt-4 flex justify-end gap-2">
@@ -796,7 +996,8 @@ export function PostCard({ post, onOpenProfile, onShareToMessage }: PostCardProp
               </button>
               <button
                 onClick={handleReport}
-                className="px-4 py-2 rounded-xl bg-red-600 text-white text-xs font-semibold hover:bg-red-500"
+                disabled={reportReason.trim().length < 3}
+                className="px-4 py-2 rounded-xl bg-red-600 text-white text-xs font-semibold hover:bg-red-500 disabled:opacity-50"
               >
                 Submit Report
               </button>
@@ -806,4 +1007,4 @@ export function PostCard({ post, onOpenProfile, onShareToMessage }: PostCardProp
       )}
     </article>
   );
-}
+});

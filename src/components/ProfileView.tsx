@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { QRCodeSVG } from 'qrcode.react';
 import {
   MapPin,
@@ -46,6 +46,12 @@ import {
   FileText,
   Search,
   Flag,
+  Award,
+  Download,
+  FolderPlus,
+  Folder,
+  LayoutGrid,
+  Calendar,
 } from 'lucide-react';
 import {
   addDoc,
@@ -73,11 +79,25 @@ import {
   OperationType,
 } from '../lib/firebase';
 import { searchMusicCatalogue, uploadMediaFiles } from '../lib/api';
+import { computeUserAchievements } from '../lib/achievements';
+import {
+  safeParseVaultJson,
+  type LifeMilestonePayload,
+  type SavedCollectionPayload,
+} from '../lib/security';
 import { useNexora } from '../context/NexoraContext';
 import { Avatar, VerifiedBadge } from './Avatar';
 import { ShareNoteBar } from './ShareNoteBar';
 import { PostCard } from './PostCard';
-import { APP_ICON_URL, type MusicTrack, type PostDoc, type Profile, type StoryHighlight } from '../types';
+import {
+  APP_ICON_URL,
+  type MusicTrack,
+  type PostDoc,
+  type Profile,
+  type ProfileLayoutStyle,
+  type ReportCategory,
+  type StoryHighlight,
+} from '../types';
 
 const THEME_COVERS: Record<Profile['theme'], string> = {
   purple: 'linear-gradient(135deg, #4C1D95 0%, #7C3AED 50%, #EC4899 100%)',
@@ -113,6 +133,9 @@ export function ProfileView({
 }: ProfileViewProps) {
   const {
     user,
+    myPrivate,
+    notes,
+    sessionStartMs,
     profilesMap,
     profileStatus,
     profileError,
@@ -241,19 +264,37 @@ export function ProfileView({
     }
   };
 
-  const [tab, setTab] = useState<'posts' | 'photos' | 'videos' | 'reels' | 'tagged' | 'timeline' | 'activity' | 'insights' | 'saved' | 'friends'>('posts');
+  const [tab, setTab] = useState<'posts' | 'photos' | 'videos' | 'reels' | 'tagged' | 'timeline' | 'activity' | 'achievements' | 'insights' | 'saved' | 'friends'>('posts');
   const [timelineFriendUid, setTimelineFriendUid] = useState<string>('');
+  const [timelineMode, setTimelineMode] = useState<'life' | 'friends'>('life');
   const [allPosts, setAllPosts] = useState<PostDoc[]>([]);
   const [editOpen, setEditOpen] = useState(false);
   const [qrOpen, setQrOpen] = useState(false);
+  const qrCardRef = useRef<HTMLDivElement | null>(null);
   const [highlightModalOpen, setHighlightModalOpen] = useState(false);
   const [viewingHighlight, setViewingHighlight] = useState<StoryHighlight | null>(null);
   const [newHighlightTitle, setNewHighlightTitle] = useState('');
   const [newHighlightGradient, setNewHighlightGradient] = useState(HIGHLIGHT_GRADIENTS[0]);
   const [reportOpen, setReportOpen] = useState(false);
+  const [reportCategory, setReportCategory] = useState<ReportCategory>('harassment');
   const [reportReason, setReportReason] = useState('');
   const [reporting, setReporting] = useState(false);
   const [newHighlightPostIds, setNewHighlightPostIds] = useState<string[]>([]);
+
+  // Vault-backed Life Milestones & Saved Collections (own profile)
+  const [lifeMilestones, setLifeMilestones] = useState<Array<{ id: string; title: string; data: LifeMilestonePayload }>>([]);
+  const [milestoneOpen, setMilestoneOpen] = useState(false);
+  const [msTitle, setMsTitle] = useState('');
+  const [msDesc, setMsDesc] = useState('');
+  const [msDate, setMsDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [msCategory, setMsCategory] = useState<LifeMilestonePayload['category']>('milestone');
+  const [msSaving, setMsSaving] = useState(false);
+
+  const [savedFolders, setSavedFolders] = useState<Array<{ id: string; title: string; data: SavedCollectionPayload }>>([]);
+  const [activeSavedFolder, setActiveSavedFolder] = useState<string>('__all__');
+  const [newFolderName, setNewFolderName] = useState('');
+  const [newFolderColor, setNewFolderColor] = useState<SavedCollectionPayload['color']>('purple');
+  const [creatingFolder, setCreatingFolder] = useState(false);
 
   // Edit form fields
   const [displayName, setDisplayName] = useState('');
@@ -272,6 +313,7 @@ export function ProfileView({
   const [socialYoutube, setSocialYoutube] = useState('');
   const [theme, setTheme] = useState<Profile['theme']>('purple');
   const [profileFrame, setProfileFrame] = useState<NonNullable<Profile['profileFrame']>>('none');
+  const [layoutStyle, setLayoutStyle] = useState<ProfileLayoutStyle>('classic');
   const [profileTrack, setProfileTrack] = useState<MusicTrack | null>(null);
   const [musicSearchQ, setMusicSearchQ] = useState('');
   const [musicResults, setMusicResults] = useState<MusicTrack[]>([]);
@@ -348,6 +390,48 @@ export function ProfileView({
     };
   }, [myUid, profileUid, isOwn, tab, retryTick]);
 
+  // Owner-only userVault listener for Life Milestones and Saved Folders
+  useEffect(() => {
+    if (!myUid || !isOwn) {
+      setLifeMilestones([]);
+      setSavedFolders([]);
+      return;
+    }
+    const unsub = onSnapshot(
+      query(collection(db, 'userVault', myUid, 'items'), limit(120)),
+      (snap) => {
+        const ms: Array<{ id: string; title: string; data: LifeMilestonePayload }> = [];
+        const folders: Array<{ id: string; title: string; data: SavedCollectionPayload }> = [];
+        for (const d of snap.docs) {
+          const row = d.data() as { kind?: string; title?: string; payloadJson?: string };
+          if (row.kind === 'life_milestone') {
+            const parsed = safeParseVaultJson<LifeMilestonePayload>(row.payloadJson, {
+              title: row.title || 'Milestone',
+              description: '',
+              dateIso: new Date().toISOString().slice(0, 10),
+              category: 'milestone',
+              createdAtMs: Date.now(),
+            });
+            ms.push({ id: d.id, title: row.title || parsed.title, data: parsed });
+          } else if (row.kind === 'saved_collection') {
+            const parsed = safeParseVaultJson<SavedCollectionPayload>(row.payloadJson, {
+              name: row.title || 'Collection',
+              color: 'purple',
+              createdAtMs: Date.now(),
+            });
+            folders.push({ id: d.id, title: row.title || parsed.name, data: parsed });
+          }
+        }
+        ms.sort((a, b) => (b.data.dateIso || '').localeCompare(a.data.dateIso || '') || (b.data.createdAtMs || 0) - (a.data.createdAtMs || 0));
+        folders.sort((a, b) => (a.data.createdAtMs || 0) - (b.data.createdAtMs || 0));
+        setLifeMilestones(ms);
+        setSavedFolders(folders);
+      },
+      () => {}
+    );
+    return unsub;
+  }, [isOwn, myUid]);
+
   const openEdit = () => {
     if (!profile) return;
     setDisplayName(profile.displayName || '');
@@ -366,6 +450,7 @@ export function ProfileView({
     setSocialYoutube(profile.socialLinks?.youtube || '');
     setTheme(profile.theme || 'purple');
     setProfileFrame(profile.profileFrame || 'none');
+    setLayoutStyle(profile.layoutStyle || 'classic');
     setProfileTrack(profile.profileTrack || null);
     setMusicSearchQ('');
     setMusicResults([]);
@@ -437,6 +522,7 @@ export function ProfileView({
         socialLinks,
         theme,
         profileFrame,
+        layoutStyle,
         profileTrack: profileTrack
           ? {
               trackId: profileTrack.trackId,
@@ -763,6 +849,220 @@ export function ProfileView({
 
   const isOnline = onlineUids.has(profile.uid);
   const profileShareUrl = `${window.location.origin}/?u=${encodeURIComponent(profile.username)}`;
+  const activeLayout: ProfileLayoutStyle = profile.layoutStyle || 'classic';
+
+  const profileOwnPublished = allPosts.filter((p) => p.authorUid === profileUid && !p.isDraft);
+  const profileLikesSum = profileOwnPublished.reduce((acc, p) => acc + (p.likesCount || 0), 0);
+  const profileCommentsSum = profileOwnPublished.reduce((acc, p) => acc + (p.commentsCount || 0), 0);
+  const profileSavesSum = profileOwnPublished.reduce((acc, p) => acc + (p.savesCount || 0), 0);
+  const profileNotesCount = notes.filter((n) => n.authorUid === profileUid).length;
+  const createdAtMs =
+    typeof profile.createdAt === 'number'
+      ? profile.createdAt
+      : (profile.createdAt as { toMillis?: () => number } | undefined)?.toMillis?.() || Date.now();
+  const accountDays = Math.max(1, Math.floor((Date.now() - createdAtMs) / 86_400_000));
+
+  const achievementSummary = computeUserAchievements({
+    postsCount: rawUserPosts.length,
+    reelsCount: userReels.length,
+    storiesCount: highlights.length,
+    notesCount: profileNotesCount,
+    friendsCount: friendUids.length,
+    totalLikes: profileLikesSum,
+    totalComments: profileCommentsSum,
+    totalSaves: profileSavesSum,
+    communitiesCount: 0,
+    accountDays,
+    milestonesCount: lifeMilestones.length,
+    twoFactorEnabled: isOwn ? Boolean(myPrivate?.twoFactorEnabled) : false,
+  });
+
+  const handleAddLifeMilestone = async () => {
+    if (!myUid || !isOwn) return;
+    const cleanTitle = msTitle.trim().slice(0, 120);
+    if (cleanTitle.length < 2) {
+      showToast('Enter a milestone title (at least 2 characters).', 'info');
+      return;
+    }
+    setMsSaving(true);
+    try {
+      const payload: LifeMilestonePayload = {
+        title: cleanTitle,
+        description: msDesc.trim().slice(0, 500),
+        dateIso: msDate || new Date().toISOString().slice(0, 10),
+        category: msCategory,
+        createdAtMs: Date.now(),
+      };
+      await addDoc(collection(db, 'userVault', myUid, 'items'), {
+        uid: myUid,
+        kind: 'life_milestone',
+        title: cleanTitle,
+        payloadJson: JSON.stringify(payload),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      setMsTitle('');
+      setMsDesc('');
+      setMilestoneOpen(false);
+      showToast('Life milestone added to timeline.', 'success');
+    } catch (err) {
+      showToast(formatFirestoreError(err).message, 'error');
+      handleFirestoreError(err, OperationType.CREATE, `userVault/${myUid}/items`);
+    } finally {
+      setMsSaving(false);
+    }
+  };
+
+  const handleDeleteLifeMilestone = async (id: string) => {
+    if (!myUid || !isOwn) return;
+    try {
+      await deleteDoc(doc(db, 'userVault', myUid, 'items', id));
+      showToast('Milestone removed.', 'info');
+    } catch (err) {
+      showToast(formatFirestoreError(err).message, 'error');
+    }
+  };
+
+  const handleCreateSavedFolder = async () => {
+    if (!myUid || !isOwn) return;
+    const clean = newFolderName.trim().slice(0, 40);
+    if (!clean) {
+      showToast('Enter a folder name.', 'info');
+      return;
+    }
+    setCreatingFolder(true);
+    try {
+      const payload: SavedCollectionPayload = {
+        name: clean,
+        color: newFolderColor,
+        createdAtMs: Date.now(),
+      };
+      await addDoc(collection(db, 'userVault', myUid, 'items'), {
+        uid: myUid,
+        kind: 'saved_collection',
+        title: clean,
+        payloadJson: JSON.stringify(payload),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      setNewFolderName('');
+      setActiveSavedFolder(clean);
+      showToast(`Folder "${clean}" created.`, 'success');
+    } catch (err) {
+      showToast(formatFirestoreError(err).message, 'error');
+    } finally {
+      setCreatingFolder(false);
+    }
+  };
+
+  const handleDeleteSavedFolder = async (folderItemId: string, folderName: string) => {
+    if (!myUid || !isOwn) return;
+    try {
+      const affected = bookmarks.filter((b) => (b.collectionName || 'Saved') === folderName);
+      await Promise.all(
+        affected.map((b) =>
+          updateDoc(doc(db, 'bookmarks', b.id), { collectionName: 'Saved' }).catch(() => {})
+        )
+      );
+      await deleteDoc(doc(db, 'userVault', myUid, 'items', folderItemId));
+      if (activeSavedFolder === folderName) {
+        setActiveSavedFolder('__all__');
+      }
+      showToast(`Deleted "${folderName}" folder; saved items moved to Saved.`, 'info');
+    } catch (err) {
+      showToast(formatFirestoreError(err).message, 'error');
+    }
+  };
+
+  const handleMoveBookmarkToFolder = async (postId: string, folderName: string) => {
+    if (!myUid || !isOwn) return;
+    const bm = bookmarks.find((b) => b.postId === postId);
+    if (!bm) return;
+    try {
+      await updateDoc(doc(db, 'bookmarks', bm.id), {
+        collectionName: folderName.slice(0, 60) || 'Saved',
+      });
+      showToast(`Moved to "${folderName}".`, 'success');
+    } catch (err) {
+      showToast(formatFirestoreError(err).message, 'error');
+    }
+  };
+
+  const handleDownloadQrPng = async () => {
+    try {
+      const svgEl = qrCardRef.current?.querySelector('svg');
+      if (!svgEl) {
+        showToast('QR code is not ready yet.', 'info');
+        return;
+      }
+      const xml = new XMLSerializer().serializeToString(svgEl);
+      const svgBlob = new Blob([xml], { type: 'image/svg+xml;charset=utf-8' });
+      const svgUrl = URL.createObjectURL(svgBlob);
+      const img = new Image();
+      await new Promise<void>((resolve, reject) => {
+        img.onload = () => resolve();
+        img.onerror = () => reject(new Error('Failed to render QR graphic.'));
+        img.src = svgUrl;
+      });
+
+      const canvas = document.createElement('canvas');
+      canvas.width = 640;
+      canvas.height = 820;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        URL.revokeObjectURL(svgUrl);
+        return;
+      }
+
+      // Branded NEXORA card background
+      const grad = ctx.createLinearGradient(0, 0, 640, 820);
+      grad.addColorStop(0, '#581C87');
+      grad.addColorStop(0.55, '#DB2777');
+      grad.addColorStop(1, '#F97316');
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, 640, 820);
+
+      // White inner card
+      ctx.fillStyle = '#FFFFFF';
+      ctx.beginPath();
+      ctx.roundRect(44, 96, 552, 640, 36);
+      ctx.fill();
+
+      // Header text
+      ctx.fillStyle = '#FFFFFF';
+      ctx.font = 'bold 28px system-ui, -apple-system, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText('NEXORA', 320, 60);
+
+      ctx.fillStyle = '#18181B';
+      ctx.font = 'bold 30px system-ui, -apple-system, sans-serif';
+      ctx.fillText(profile.displayName.slice(0, 28), 320, 165);
+
+      ctx.fillStyle = '#71717A';
+      ctx.font = '600 20px system-ui, -apple-system, sans-serif';
+      ctx.fillText(`@${profile.username}`, 320, 200);
+
+      // Draw QR centered
+      ctx.drawImage(img, 140, 240, 360, 360);
+      URL.revokeObjectURL(svgUrl);
+
+      ctx.fillStyle = '#52525B';
+      ctx.font = '500 18px system-ui, -apple-system, sans-serif';
+      ctx.fillText('Scan to connect on NEXORA', 320, 645);
+      ctx.fillStyle = '#9333EA';
+      ctx.font = '600 16px monospace';
+      ctx.fillText('Connect. Create. Share. Discover.', 320, 685);
+
+      const pngUrl = canvas.toDataURL('image/png');
+      const a = document.createElement('a');
+      a.href = pngUrl;
+      a.download = `nexora-${profile.username}-qr.png`;
+      a.click();
+      showToast('NEXORA QR card PNG downloaded.', 'success');
+    } catch {
+      showToast('Could not export QR PNG card.', 'error');
+    }
+  };
 
   return (
     <div className="max-w-3xl mx-auto w-full">
@@ -798,11 +1098,21 @@ export function ProfileView({
       {/* MANDATORY REQUIREMENT: Share Note appears at the VERY TOP of the Profile screen, ABOVE the profile header */}
       <ShareNoteBar variant="profile" targetUid={profileUid} onOpenProfile={onOpenProfile} />
 
-      {/* Profile Header Card */}
-      <div className="rounded-3xl bg-white dark:bg-[#131622] border border-zinc-200 dark:border-zinc-800 overflow-hidden mb-6">
+      {/* Profile Header Card (Differentiated by activeLayout) */}
+      <div
+        className={`rounded-3xl bg-white dark:bg-[#131622] overflow-hidden mb-6 ${
+          activeLayout === 'creator_showcase'
+            ? 'border-2 border-purple-500/40 shadow-lg shadow-purple-500/10'
+            : activeLayout === 'bento_portfolio'
+            ? 'border border-pink-500/30 shadow-sm'
+            : 'border border-zinc-200 dark:border-zinc-800'
+        }`}
+      >
         {/* Cover Photo */}
         <div
-          className="relative h-40 sm:h-52 w-full"
+          className={`relative w-full ${
+            activeLayout === 'compact_minimal' ? 'h-24 sm:h-28' : 'h-40 sm:h-52'
+          }`}
           style={{ background: THEME_COVERS[profile.theme || 'purple'] }}
         >
           {profile.coverURL && isSafeUrl(profile.coverURL) && (
@@ -1173,7 +1483,34 @@ export function ProfileView({
               </div>
             )}
 
-            <div className="mt-4 pt-4 border-t border-zinc-100 dark:border-zinc-800 flex items-center gap-6 text-sm">
+            {activeLayout === 'bento_portfolio' && (
+              <div className="mt-4 grid grid-cols-2 sm:grid-cols-4 gap-2">
+                <div className="rounded-2xl bg-zinc-50 dark:bg-zinc-900/70 p-2.5 border border-zinc-200/70 dark:border-zinc-800">
+                  <p className="text-[10px] font-bold uppercase text-zinc-400">Level</p>
+                  <p className="text-xs font-bold text-purple-600 dark:text-purple-400">
+                    Lv.{achievementSummary.level} {achievementSummary.levelTitle}
+                  </p>
+                </div>
+                <div className="rounded-2xl bg-zinc-50 dark:bg-zinc-900/70 p-2.5 border border-zinc-200/70 dark:border-zinc-800">
+                  <p className="text-[10px] font-bold uppercase text-zinc-400">Interactions</p>
+                  <p className="text-xs font-mono font-bold">
+                    {profileLikesSum + profileCommentsSum + profileSavesSum}
+                  </p>
+                </div>
+                <div className="rounded-2xl bg-zinc-50 dark:bg-zinc-900/70 p-2.5 border border-zinc-200/70 dark:border-zinc-800">
+                  <p className="text-[10px] font-bold uppercase text-zinc-400">Badges</p>
+                  <p className="text-xs font-mono font-bold">
+                    {achievementSummary.unlockedCount}/{achievementSummary.items.length}
+                  </p>
+                </div>
+                <div className="rounded-2xl bg-zinc-50 dark:bg-zinc-900/70 p-2.5 border border-zinc-200/70 dark:border-zinc-800">
+                  <p className="text-[10px] font-bold uppercase text-zinc-400">Highlights</p>
+                  <p className="text-xs font-mono font-bold">{highlights.length}</p>
+                </div>
+              </div>
+            )}
+
+            <div className="mt-4 pt-4 border-t border-zinc-100 dark:border-zinc-800 flex flex-wrap items-center gap-x-6 gap-y-2 text-sm">
               <button onClick={() => setTab('friends')} className="hover:underline">
                 <span className="font-display font-bold tabular-nums text-zinc-950 dark:text-white">
                   {friendUids.length}
@@ -1192,6 +1529,14 @@ export function ProfileView({
                 </span>{' '}
                 <span className="text-zinc-500 text-xs">Reels</span>
               </div>
+              <button
+                type="button"
+                onClick={() => setTab('achievements')}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-xl bg-purple-600/10 text-purple-700 dark:text-purple-300 text-xs font-semibold hover:bg-purple-600/20"
+              >
+                <Award className="w-3.5 h-3.5 text-amber-500" />
+                Lv.{achievementSummary.level} · {achievementSummary.unlockedCount} Badges
+              </button>
               {!isOwn && (
                 <div className="text-xs text-zinc-500">
                   <span className="font-semibold tabular-nums text-zinc-800 dark:text-zinc-200">
@@ -1311,8 +1656,8 @@ export function ProfileView({
                 { id: 'videos', label: 'Videos', Icon: Film },
                 { id: 'reels', label: 'Reels', Icon: Video },
                 { id: 'tagged', label: 'Tagged', Icon: AtSign },
-                ...(!isOwn && status === 'FRIENDS' ? [{ id: 'timeline', label: 'Timeline', Icon: History }] : []),
-                ...(isOwn ? [{ id: 'timeline', label: 'Friendship Timeline', Icon: History }] : []),
+                { id: 'timeline', label: 'Life Timeline', Icon: History },
+                { id: 'achievements', label: 'Achievements', Icon: Award },
                 { id: 'activity', label: 'Activity', Icon: Activity },
                 ...(isOwn ? [{ id: 'insights', label: 'Insights & Drafts', Icon: BarChart3 }] : []),
                 ...(isOwn ? [{ id: 'saved', label: 'Saved', Icon: Bookmark }] : []),
@@ -1340,12 +1685,25 @@ export function ProfileView({
                 No posts yet.
               </p>
             ) : (
-              <div className="space-y-5">
+              <div
+                className={
+                  activeLayout === 'bento_portfolio' || activeLayout === 'creator_showcase'
+                    ? 'grid grid-cols-1 md:grid-cols-2 gap-4 items-start'
+                    : 'space-y-5'
+                }
+              >
                 {userPosts.map((p) => {
                   const isPinned = profile.pinnedPostId === p.id;
                   const isFeatured = (profile.featuredPostIds || []).includes(p.id);
                   return (
-                    <div key={p.id} className="space-y-1.5">
+                    <div
+                      key={p.id}
+                      className={`space-y-1.5 ${
+                        isPinned && (activeLayout === 'bento_portfolio' || activeLayout === 'creator_showcase')
+                          ? 'md:col-span-2'
+                          : ''
+                      }`}
+                    >
                       {(isPinned || isOwn) && (
                         <div className="flex items-center justify-between px-2 text-[11px]">
                           {isPinned ? (
@@ -1474,72 +1832,317 @@ export function ProfileView({
 
             return (
               <div className="space-y-4">
-                <div className="rounded-3xl bg-white dark:bg-[#131622] border border-zinc-200 dark:border-zinc-800 p-5 space-y-3">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div>
-                      <h3 className="font-display font-bold text-base flex items-center gap-1.5">
-                        <History className="w-4 h-4 text-purple-600" /> Friendship Timeline
-                      </h3>
-                      <p className="text-xs text-zinc-500">
-                        Chronological milestones, tags &amp; posts with mutual friends.
-                      </p>
-                    </div>
-                    {isOwn && friendUids.length > 0 && (
-                      <select
-                        value={selectedFriendId}
-                        onChange={(e) => setTimelineFriendUid(e.target.value)}
-                        className="px-3 py-1.5 rounded-xl bg-zinc-100 dark:bg-zinc-900 text-xs font-semibold"
-                      >
-                        {friendUids.map((fid) => (
-                          <option key={fid} value={fid}>
-                            {profilesMap[fid]?.displayName || fid}
-                          </option>
-                        ))}
-                      </select>
-                    )}
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="inline-flex p-1 rounded-xl bg-zinc-100 dark:bg-[#131622] border border-zinc-200 dark:border-zinc-800">
+                    <button
+                      type="button"
+                      onClick={() => setTimelineMode('life')}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer ${
+                        timelineMode === 'life' ? 'bg-white dark:bg-zinc-800 text-purple-600 shadow-xs' : 'text-zinc-500'
+                      }`}
+                    >
+                      NEXORA Life Timeline
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setTimelineMode('friends')}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer ${
+                        timelineMode === 'friends' ? 'bg-white dark:bg-zinc-800 text-purple-600 shadow-xs' : 'text-zinc-500'
+                      }`}
+                    >
+                      Friendship Timeline
+                    </button>
                   </div>
-                  {selectedFriend && (
-                    <div className="rounded-2xl bg-gradient-to-r from-purple-500/10 via-pink-500/10 to-orange-500/10 p-3.5 flex items-center justify-between gap-3">
-                      <div className="flex items-center gap-3 min-w-0">
-                        <Avatar src={selectedFriend.photoURL} name={selectedFriend.displayName} size="sm" />
-                        <div className="min-w-0">
-                          <p className="text-xs font-bold truncate">
-                            Friends with {selectedFriend.displayName}
-                          </p>
-                          <p className="text-[11px] text-zinc-500">
-                            {fDoc?.createdAt ? `Connected ${formatRelativeTime(fDoc.createdAt)}` : 'Mutual NEXORA connection'}
-                          </p>
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => onStartChat(selectedFriend.uid)}
-                        className="px-3 py-1.5 rounded-xl bg-white dark:bg-zinc-900 text-xs font-semibold shrink-0"
-                      >
-                        Message
-                      </button>
-                    </div>
+                  {timelineMode === 'life' && isOwn && (
+                    <button
+                      type="button"
+                      onClick={() => setMilestoneOpen((v) => !v)}
+                      className="px-3.5 py-2 rounded-xl nexora-gradient text-white text-xs font-semibold inline-flex items-center gap-1.5"
+                    >
+                      <Plus className="w-3.5 h-3.5" /> Add Life Milestone
+                    </button>
                   )}
                 </div>
 
-                {!selectedFriendId ? (
-                  <p className="text-sm text-zinc-500 text-center py-12 rounded-3xl bg-zinc-50 dark:bg-[#131622] border border-zinc-200 dark:border-zinc-800">
-                    Connect with mutual friends to view your shared Friendship Timeline.
-                  </p>
-                ) : sharedTimelinePosts.length === 0 ? (
-                  <p className="text-sm text-zinc-500 text-center py-12 rounded-3xl bg-zinc-50 dark:bg-[#131622] border border-zinc-200 dark:border-zinc-800">
-                    No shared timeline posts or tags yet with {selectedFriend?.displayName || 'this friend'}.
-                  </p>
-                ) : (
+                {timelineMode === 'life' ? (
                   <div className="space-y-4">
-                    {sharedTimelinePosts.map((p) => (
-                      <PostCard key={p.id} post={p} onOpenProfile={onOpenProfile} onShareToMessage={onSharePostToMessage} />
-                    ))}
+                    {isOwn && milestoneOpen && (
+                      <div className="rounded-3xl bg-white dark:bg-[#131622] border border-purple-500/30 p-5 space-y-3">
+                        <div className="flex items-center justify-between">
+                          <h3 className="font-display font-bold text-sm">Record Life Milestone</h3>
+                          <button type="button" onClick={() => setMilestoneOpen(false)} className="text-zinc-400 hover:text-zinc-600">
+                            <X className="w-4 h-4" />
+                          </button>
+                        </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
+                          <input
+                            value={msTitle}
+                            onChange={(e) => setMsTitle(e.target.value.slice(0, 120))}
+                            placeholder="Milestone title (e.g. Graduated University)"
+                            className="px-3 py-2 rounded-xl bg-zinc-100 dark:bg-zinc-900 focus:outline-none sm:col-span-2"
+                          />
+                          <input
+                            type="date"
+                            value={msDate}
+                            onChange={(e) => setMsDate(e.target.value)}
+                            className="px-3 py-2 rounded-xl bg-zinc-100 dark:bg-zinc-900"
+                          />
+                          <select
+                            value={msCategory}
+                            onChange={(e) => setMsCategory(e.target.value as LifeMilestonePayload['category'])}
+                            className="px-3 py-2 rounded-xl bg-zinc-100 dark:bg-zinc-900 font-semibold capitalize"
+                          >
+                            <option value="milestone">Life Milestone</option>
+                            <option value="career">Career</option>
+                            <option value="education">Education</option>
+                            <option value="travel">Travel</option>
+                            <option value="creative">Creative</option>
+                            <option value="social">Social</option>
+                          </select>
+                          <textarea
+                            value={msDesc}
+                            onChange={(e) => setMsDesc(e.target.value.slice(0, 500))}
+                            rows={2}
+                            placeholder="Story or memory details..."
+                            className="px-3 py-2 rounded-xl bg-zinc-100 dark:bg-zinc-900 focus:outline-none sm:col-span-2 resize-none"
+                          />
+                        </div>
+                        <div className="flex justify-end gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setMilestoneOpen(false)}
+                            className="px-3.5 py-1.5 rounded-xl text-xs font-semibold text-zinc-500"
+                          >
+                            Cancel
+                          </button>
+                          <button
+                            type="button"
+                            disabled={msSaving}
+                            onClick={handleAddLifeMilestone}
+                            className="px-4 py-1.5 rounded-xl nexora-gradient text-white text-xs font-semibold disabled:opacity-60"
+                          >
+                            {msSaving ? 'Saving...' : 'Save Milestone'}
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="rounded-3xl bg-white dark:bg-[#131622] border border-zinc-200 dark:border-zinc-800 p-5 space-y-4">
+                      <div className="relative pl-6 border-l-2 border-purple-500/30 space-y-5">
+                        {lifeMilestones.map((m) => (
+                          <div key={m.id} className="relative">
+                            <span className="absolute -left-[31px] top-1 w-3.5 h-3.5 rounded-full bg-gradient-to-r from-purple-600 to-pink-500 ring-4 ring-white dark:ring-[#131622]" />
+                            <div className="rounded-2xl bg-zinc-50 dark:bg-zinc-900/60 p-3.5 flex items-start justify-between gap-2">
+                              <div className="min-w-0">
+                                <div className="flex flex-wrap items-center gap-2 text-[11px] text-zinc-500">
+                                  <span className="inline-flex items-center gap-1 font-mono font-semibold text-purple-600 dark:text-purple-400">
+                                    <Calendar className="w-3 h-3" /> {m.data.dateIso}
+                                  </span>
+                                  <span className="px-2 py-0.5 rounded-md bg-purple-600/10 text-purple-700 dark:text-purple-300 capitalize font-semibold">
+                                    {m.data.category}
+                                  </span>
+                                </div>
+                                <p className="text-sm font-bold mt-1">{m.data.title}</p>
+                                {m.data.description && (
+                                  <p className="text-xs text-zinc-600 dark:text-zinc-300 mt-1 whitespace-pre-wrap">
+                                    {m.data.description}
+                                  </p>
+                                )}
+                              </div>
+                              {isOwn && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeleteLifeMilestone(m.id)}
+                                  className="p-1.5 text-zinc-400 hover:text-red-500 shrink-0"
+                                  aria-label="Delete milestone"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        ))}
+
+                        {profileOwnPublished.slice(0, 8).map((p) => (
+                          <div key={p.id} className="relative">
+                            <span className="absolute -left-[30px] top-1.5 w-3 h-3 rounded-full bg-orange-400 ring-4 ring-white dark:ring-[#131622]" />
+                            <div className="rounded-2xl bg-zinc-50 dark:bg-zinc-900/40 p-3 text-xs space-y-1">
+                              <div className="flex items-center justify-between text-[11px] text-zinc-500">
+                                <span className="capitalize font-semibold text-pink-600 dark:text-pink-400">
+                                  Shared a {p.kind}
+                                </span>
+                                <span>{p.createdAt ? formatRelativeTime(p.createdAt) : ''}</span>
+                              </div>
+                              <p className="text-zinc-800 dark:text-zinc-200 line-clamp-2">
+                                {p.caption || `Published a ${p.kind} post`}
+                              </p>
+                            </div>
+                          </div>
+                        ))}
+
+                        <div className="relative">
+                          <span className="absolute -left-[31px] top-1 w-3.5 h-3.5 rounded-full bg-emerald-500 ring-4 ring-white dark:ring-[#131622]" />
+                          <div className="rounded-2xl bg-gradient-to-r from-purple-600/10 via-pink-500/10 to-orange-500/10 p-3.5 text-xs">
+                            <p className="font-bold text-zinc-900 dark:text-white">
+                              Joined NEXORA
+                            </p>
+                            <p className="text-zinc-500 mt-0.5">
+                              {profile.createdAt
+                                ? `Member since ${new Date(createdAtMs).toLocaleDateString()} · ${accountDays} days on NEXORA`
+                                : 'Active NEXORA member'}
+                            </p>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
                   </div>
+                ) : (
+                  <>
+                    <div className="rounded-3xl bg-white dark:bg-[#131622] border border-zinc-200 dark:border-zinc-800 p-5 space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <h3 className="font-display font-bold text-base flex items-center gap-1.5">
+                            <History className="w-4 h-4 text-purple-600" /> Friendship Timeline
+                          </h3>
+                          <p className="text-xs text-zinc-500">
+                            Chronological milestones, tags &amp; posts with mutual friends.
+                          </p>
+                        </div>
+                        {isOwn && friendUids.length > 0 && (
+                          <select
+                            value={selectedFriendId}
+                            onChange={(e) => setTimelineFriendUid(e.target.value)}
+                            className="px-3 py-1.5 rounded-xl bg-zinc-100 dark:bg-zinc-900 text-xs font-semibold"
+                          >
+                            {friendUids.map((fid) => (
+                              <option key={fid} value={fid}>
+                                {profilesMap[fid]?.displayName || fid}
+                              </option>
+                            ))}
+                          </select>
+                        )}
+                      </div>
+                      {selectedFriend && (
+                        <div className="rounded-2xl bg-gradient-to-r from-purple-500/10 via-pink-500/10 to-orange-500/10 p-3.5 flex items-center justify-between gap-3">
+                          <div className="flex items-center gap-3 min-w-0">
+                            <Avatar src={selectedFriend.photoURL} name={selectedFriend.displayName} size="sm" />
+                            <div className="min-w-0">
+                              <p className="text-xs font-bold truncate">
+                                Friends with {selectedFriend.displayName}
+                              </p>
+                              <p className="text-[11px] text-zinc-500">
+                                {fDoc?.createdAt ? `Connected ${formatRelativeTime(fDoc.createdAt)}` : 'Mutual NEXORA connection'}
+                              </p>
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => onStartChat(selectedFriend.uid)}
+                            className="px-3 py-1.5 rounded-xl bg-white dark:bg-zinc-900 text-xs font-semibold shrink-0"
+                          >
+                            Message
+                          </button>
+                        </div>
+                      )}
+                    </div>
+
+                    {!selectedFriendId ? (
+                      <p className="text-sm text-zinc-500 text-center py-12 rounded-3xl bg-zinc-50 dark:bg-[#131622] border border-zinc-200 dark:border-zinc-800">
+                        Connect with mutual friends to view your shared Friendship Timeline.
+                      </p>
+                    ) : sharedTimelinePosts.length === 0 ? (
+                      <p className="text-sm text-zinc-500 text-center py-12 rounded-3xl bg-zinc-50 dark:bg-[#131622] border border-zinc-200 dark:border-zinc-800">
+                        No shared timeline posts or tags yet with {selectedFriend?.displayName || 'this friend'}.
+                      </p>
+                    ) : (
+                      <div className="space-y-4">
+                        {sharedTimelinePosts.map((p) => (
+                          <PostCard key={p.id} post={p} onOpenProfile={onOpenProfile} onShareToMessage={onSharePostToMessage} />
+                        ))}
+                      </div>
+                    )}
+                  </>
                 )}
               </div>
             );
           })()}
+
+          {tab === 'achievements' && (
+            <div className="space-y-4">
+              <div className="rounded-3xl bg-gradient-to-r from-purple-700 via-pink-600 to-orange-500 p-5 text-white space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <p className="text-[11px] font-bold uppercase tracking-widest text-white/85 inline-flex items-center gap-1.5">
+                      <Award className="w-3.5 h-3.5" /> Advanced Achievement System
+                    </p>
+                    <h3 className="font-display font-bold text-xl mt-0.5">
+                      Level {achievementSummary.level} · {achievementSummary.levelTitle}
+                    </h3>
+                  </div>
+                  <div className="text-right font-mono">
+                    <p className="text-lg font-extrabold">{achievementSummary.totalXp} XP</p>
+                    <p className="text-[11px] text-white/85">Next level at {achievementSummary.nextLevelXp} XP</p>
+                  </div>
+                </div>
+                <div className="h-2.5 rounded-full bg-black/25 overflow-hidden">
+                  <div
+                    className="h-full rounded-full bg-white transition-all duration-300"
+                    style={{ width: `${achievementSummary.levelProgressPct}%` }}
+                  />
+                </div>
+                <div className="flex items-center justify-between text-xs text-white/90">
+                  <span>{achievementSummary.unlockedCount} of {achievementSummary.items.length} Badges Unlocked</span>
+                  <span>{achievementSummary.platinumCount} Platinum Tiers</span>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                {achievementSummary.items.map((item) => (
+                  <div
+                    key={item.id}
+                    className="rounded-2xl bg-white dark:bg-[#131622] border border-zinc-200 dark:border-zinc-800 p-4 space-y-2.5"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <span className="text-[10px] font-bold uppercase tracking-wider text-zinc-400">
+                          {item.category}
+                        </span>
+                        <h4 className="text-sm font-bold text-zinc-950 dark:text-white">{item.title}</h4>
+                      </div>
+                      <span
+                        className={`px-2.5 py-0.5 rounded-lg text-[11px] font-bold shrink-0 ${
+                          item.tier === 'Platinum'
+                            ? 'bg-cyan-500/15 text-cyan-600 dark:text-cyan-300'
+                            : item.tier === 'Gold'
+                            ? 'bg-amber-500/15 text-amber-600 dark:text-amber-300'
+                            : item.tier === 'Silver'
+                            ? 'bg-zinc-300/50 text-zinc-700 dark:text-zinc-200'
+                            : item.tier === 'Bronze'
+                            ? 'bg-orange-500/15 text-orange-600 dark:text-orange-300'
+                            : 'bg-zinc-100 dark:bg-zinc-800 text-zinc-500'
+                        }`}
+                      >
+                        {item.tier}
+                      </span>
+                    </div>
+                    <p className="text-xs text-zinc-500">{item.description}</p>
+                    <div className="h-2 rounded-full bg-zinc-100 dark:bg-zinc-900 overflow-hidden">
+                      <div
+                        className="h-full rounded-full bg-gradient-to-r from-purple-600 to-pink-500"
+                        style={{ width: `${item.progressPct}%` }}
+                      />
+                    </div>
+                    <div className="flex items-center justify-between text-[11px] font-mono text-zinc-500">
+                      <span>
+                        {item.currentValue} {item.metricLabel}
+                      </span>
+                      <span>{item.nextTarget ? `Next tier: ${item.nextTarget}` : 'Platinum Maxed'}</span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
 
           {tab === 'insights' && isOwn && (() => {
             const ownAll = allPosts.filter((p) => p.authorUid === myUid);
@@ -1621,20 +2224,50 @@ export function ProfileView({
                 <p className="text-sm font-semibold">Activity is hidden by {profile.displayName}'s privacy settings.</p>
               </div>
             ) : (
-              <div className="space-y-3">
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+              <div className="space-y-4">
+                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
                   {[
-                    { label: 'Total Posts', val: rawUserPosts.length },
+                    { label: 'Posts', val: rawUserPosts.length },
+                    { label: 'Reels', val: userReels.length },
                     { label: 'Photos', val: userPhotos.length },
-                    { label: 'Mentions', val: taggedPosts.length },
+                    { label: 'Notes', val: profileNotesCount },
+                    { label: 'Friends', val: friendUids.length },
                     { label: isOwn ? 'Saved Items' : 'Highlights', val: isOwn ? savedPosts.length : highlights.length },
                   ].map((s) => (
                     <div key={s.label} className="rounded-2xl bg-white dark:bg-[#131622] border border-zinc-200 dark:border-zinc-800 p-3.5 text-center">
-                      <div className="text-xl font-black text-purple-600 dark:text-purple-400">{s.val}</div>
+                      <div className="text-xl font-black font-mono tabular-nums text-purple-600 dark:text-purple-400">{s.val}</div>
                       <div className="text-[11px] font-semibold text-zinc-500 mt-0.5">{s.label}</div>
                     </div>
                   ))}
                 </div>
+
+                <div className="rounded-3xl bg-white dark:bg-[#131622] border border-zinc-200 dark:border-zinc-800 p-4 space-y-3">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-bold uppercase tracking-wider text-zinc-500">
+                      Personal Activity Dashboard
+                    </span>
+                    {isOwn && (
+                      <span className="font-mono text-[11px] text-purple-600 dark:text-purple-400">
+                        Session: {Math.max(1, Math.floor((Date.now() - sessionStartMs) / 60000))}m active
+                      </span>
+                    )}
+                  </div>
+                  <div className="grid grid-cols-3 gap-2 text-center text-xs">
+                    <div className="p-2.5 rounded-xl bg-zinc-50 dark:bg-zinc-900/60">
+                      <p className="font-mono font-bold text-base text-pink-500">{profileLikesSum}</p>
+                      <p className="text-[10px] text-zinc-500">Likes Received</p>
+                    </div>
+                    <div className="p-2.5 rounded-xl bg-zinc-50 dark:bg-zinc-900/60">
+                      <p className="font-mono font-bold text-base text-purple-600">{profileCommentsSum}</p>
+                      <p className="text-[10px] text-zinc-500">Comments</p>
+                    </div>
+                    <div className="p-2.5 rounded-xl bg-zinc-50 dark:bg-zinc-900/60">
+                      <p className="font-mono font-bold text-base text-orange-500">{profileSavesSum}</p>
+                      <p className="text-[10px] text-zinc-500">Saves</p>
+                    </div>
+                  </div>
+                </div>
+
                 <div className="rounded-3xl bg-white dark:bg-[#131622] border border-zinc-200 dark:border-zinc-800 p-4 space-y-2.5">
                   <div className="text-xs font-bold uppercase tracking-wider text-zinc-500">
                     Recent Activity & Mentions ({actPrivacy})
@@ -1660,19 +2293,144 @@ export function ProfileView({
             )
           )}
 
-          {tab === 'saved' && isOwn && (
-            savedPosts.length === 0 ? (
-              <p className="text-sm text-zinc-500 text-center py-14 rounded-3xl bg-zinc-50 dark:bg-[#131622] border border-zinc-200 dark:border-zinc-800">
-                No saved posts yet. Bookmark any post or reel to keep it here.
-              </p>
-            ) : (
-              <div className="space-y-5">
-                {savedPosts.map((p) => (
-                  <PostCard key={p.id} post={p} onOpenProfile={onOpenProfile} onShareToMessage={onSharePostToMessage} />
-                ))}
+          {tab === 'saved' && isOwn && (() => {
+            const folderNamesSet = new Set<string>(['Saved']);
+            for (const f of savedFolders) folderNamesSet.add(f.data.name || f.title);
+            for (const bm of bookmarks) folderNamesSet.add(bm.collectionName || 'Saved');
+            const allFolderNames = Array.from(folderNamesSet);
+            const bookmarkByPostId = new Map(bookmarks.map((b) => [b.postId, b]));
+            const filteredSavedPosts =
+              activeSavedFolder === '__all__'
+                ? savedPosts
+                : savedPosts.filter((p) => (bookmarkByPostId.get(p.id)?.collectionName || 'Saved') === activeSavedFolder);
+
+            return (
+              <div className="space-y-4">
+                <div className="rounded-3xl bg-white dark:bg-[#131622] border border-zinc-200 dark:border-zinc-800 p-4 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h3 className="font-display font-bold text-sm flex items-center gap-1.5">
+                      <Folder className="w-4 h-4 text-purple-600" /> Post Collections &amp; Saved Folders
+                    </h3>
+                    <span className="text-[11px] text-zinc-500 font-mono">
+                      {savedPosts.length} saved · {allFolderNames.length} folders
+                    </span>
+                  </div>
+
+                  {/* Create new folder row */}
+                  <div className="flex flex-wrap items-center gap-2">
+                    <input
+                      value={newFolderName}
+                      onChange={(e) => setNewFolderName(e.target.value.slice(0, 40))}
+                      placeholder="New collection folder (e.g. Recipes, Design)"
+                      className="flex-1 min-w-[180px] px-3 py-2 rounded-xl bg-zinc-100 dark:bg-zinc-900 text-xs focus:outline-none"
+                    />
+                    <select
+                      value={newFolderColor}
+                      onChange={(e) => setNewFolderColor(e.target.value as SavedCollectionPayload['color'])}
+                      className="px-2.5 py-2 rounded-xl bg-zinc-100 dark:bg-zinc-900 text-xs font-semibold capitalize"
+                      aria-label="Folder color"
+                    >
+                      <option value="purple">Purple</option>
+                      <option value="pink">Pink</option>
+                      <option value="orange">Orange</option>
+                      <option value="blue">Blue</option>
+                      <option value="emerald">Emerald</option>
+                    </select>
+                    <button
+                      type="button"
+                      disabled={creatingFolder || !newFolderName.trim()}
+                      onClick={handleCreateSavedFolder}
+                      className="px-3.5 py-2 rounded-xl nexora-gradient text-white text-xs font-semibold inline-flex items-center gap-1 disabled:opacity-50"
+                    >
+                      <FolderPlus className="w-3.5 h-3.5" /> Create
+                    </button>
+                  </div>
+
+                  {/* Folder filter chips */}
+                  <div className="flex items-center gap-1.5 flex-wrap pt-1">
+                    <button
+                      type="button"
+                      onClick={() => setActiveSavedFolder('__all__')}
+                      className={`px-3 py-1.5 rounded-xl text-xs font-semibold cursor-pointer ${
+                        activeSavedFolder === '__all__'
+                          ? 'nexora-gradient text-white'
+                          : 'bg-zinc-100 dark:bg-zinc-900 text-zinc-600 dark:text-zinc-300'
+                      }`}
+                    >
+                      All ({savedPosts.length})
+                    </button>
+                    {allFolderNames.map((fname) => {
+                      const count = savedPosts.filter(
+                        (p) => (bookmarkByPostId.get(p.id)?.collectionName || 'Saved') === fname
+                      ).length;
+                      const customDoc = savedFolders.find((f) => (f.data.name || f.title) === fname);
+                      return (
+                        <div key={fname} className="inline-flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => setActiveSavedFolder(fname)}
+                            className={`px-3 py-1.5 rounded-xl text-xs font-semibold cursor-pointer ${
+                              activeSavedFolder === fname
+                                ? 'nexora-gradient text-white'
+                                : 'bg-zinc-100 dark:bg-zinc-900 text-zinc-600 dark:text-zinc-300'
+                            }`}
+                          >
+                            {fname} ({count})
+                          </button>
+                          {customDoc && (
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteSavedFolder(customDoc.id, fname)}
+                              title={`Delete ${fname} folder`}
+                              className="p-1 text-zinc-400 hover:text-red-500"
+                            >
+                              <X className="w-3 h-3" />
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {filteredSavedPosts.length === 0 ? (
+                  <p className="text-sm text-zinc-500 text-center py-14 rounded-3xl bg-zinc-50 dark:bg-[#131622] border border-zinc-200 dark:border-zinc-800">
+                    {savedPosts.length === 0
+                      ? 'No saved posts yet. Bookmark any post or reel to organize it into collections.'
+                      : `No saved posts in "${activeSavedFolder}" yet.`}
+                  </p>
+                ) : (
+                  <div className="space-y-4">
+                    {filteredSavedPosts.map((p) => {
+                      const currentFolder = bookmarkByPostId.get(p.id)?.collectionName || 'Saved';
+                      return (
+                        <div key={p.id} className="space-y-1.5">
+                          <div className="flex items-center justify-between px-2 text-[11px]">
+                            <span className="inline-flex items-center gap-1 font-semibold text-purple-600 dark:text-purple-400">
+                              <Folder className="w-3 h-3" /> Folder: {currentFolder}
+                            </span>
+                            <select
+                              value={currentFolder}
+                              onChange={(e) => void handleMoveBookmarkToFolder(p.id, e.target.value)}
+                              className="px-2.5 py-1 rounded-lg bg-zinc-100 dark:bg-zinc-900 text-[11px] font-semibold"
+                              aria-label="Move saved post to folder"
+                            >
+                              {allFolderNames.map((fn) => (
+                                <option key={fn} value={fn}>
+                                  Move to: {fn}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                          <PostCard post={p} onOpenProfile={onOpenProfile} onShareToMessage={onSharePostToMessage} />
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
-            )
-          )}
+            );
+          })()}
 
           {tab === 'friends' && (
             <div className="space-y-5">
@@ -1940,6 +2698,37 @@ export function ProfileView({
                 </div>
               </div>
 
+              {/* Custom Profile Layout Selector */}
+              <div>
+                <span className="text-xs font-medium text-zinc-500 inline-flex items-center gap-1 mb-1.5">
+                  <LayoutGrid className="w-3.5 h-3.5 text-purple-500" /> Custom Profile Layout
+                </span>
+                <div className="grid grid-cols-2 gap-2">
+                  {(
+                    [
+                      ['classic', 'Classic Feed', 'Standard banner + single-column feed'],
+                      ['creator_showcase', 'Creator Showcase', 'Highlighted border + 2-column grid'],
+                      ['compact_minimal', 'Compact Minimal', 'Slim banner + clean compact density'],
+                      ['bento_portfolio', 'Bento Portfolio', 'Metric bento tiles + 2-column showcase'],
+                    ] as const
+                  ).map(([id, label, desc]) => (
+                    <button
+                      key={id}
+                      type="button"
+                      onClick={() => setLayoutStyle(id)}
+                      className={`p-2.5 rounded-xl text-left border transition-colors ${
+                        layoutStyle === id
+                          ? 'border-purple-600 bg-purple-600/10 text-purple-700 dark:text-purple-300'
+                          : 'border-zinc-200 dark:border-zinc-700 text-zinc-700 dark:text-zinc-300'
+                      }`}
+                    >
+                      <p className="text-xs font-bold">{label}</p>
+                      <p className="text-[10px] opacity-80">{desc}</p>
+                    </button>
+                  ))}
+                </div>
+              </div>
+
               {/* Profile Music Identity Picker */}
               <div className="pt-2 border-t border-zinc-200 dark:border-zinc-800 space-y-2">
                 <div className="flex items-center justify-between">
@@ -2166,27 +2955,77 @@ export function ProfileView({
         </div>
       )}
 
-      {/* QR Profile Modal */}
+      {/* Branded QR Profile Sharing Modal */}
       {qrOpen && (
         <div onClick={() => setQrOpen(false)} className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
           <div
             onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-xs rounded-3xl bg-white dark:bg-[#131622] border border-zinc-200 dark:border-zinc-800 p-6 text-center"
+            className="w-full max-w-sm rounded-3xl bg-white dark:bg-[#131622] border border-zinc-200 dark:border-zinc-800 overflow-hidden shadow-2xl"
           >
-            <h3 className="font-display font-bold text-lg mb-1">{profile.displayName}</h3>
-            <p className="text-xs text-zinc-500 mb-4">@{profile.username} · NEXORA QR</p>
-            <div className="inline-block p-4 rounded-2xl bg-white shadow-inner border border-zinc-200">
-              <QRCodeSVG value={profileShareUrl} size={180} fgColor="#18181B" />
+            <div className="bg-gradient-to-r from-purple-700 via-pink-600 to-orange-500 p-5 text-white text-center relative">
+              <button
+                type="button"
+                onClick={() => setQrOpen(false)}
+                className="absolute top-3 right-3 p-1.5 rounded-full bg-black/25 hover:bg-black/40 text-white"
+                aria-label="Close QR modal"
+              >
+                <X className="w-4 h-4" />
+              </button>
+              <p className="text-[10px] font-bold uppercase tracking-widest text-white/85">NEXORA Profile Pass</p>
+              <div className="mt-2 flex flex-col items-center">
+                <Avatar src={profile.photoURL} name={profile.displayName} size="lg" />
+                <h3 className="font-display font-bold text-lg mt-2 inline-flex items-center gap-1">
+                  {profile.displayName} {profile.isVerified && <VerifiedBadge className="w-4 h-4" />}
+                </h3>
+                <p className="text-xs text-white/85">@{profile.username}</p>
+              </div>
             </div>
-            <button
-              onClick={() => {
-                navigator.clipboard?.writeText(profileShareUrl).catch(() => {});
-                showToast('Profile link copied.', 'success');
-              }}
-              className="mt-5 w-full py-2.5 rounded-xl nexora-gradient text-white text-xs font-semibold"
-            >
-              Copy Profile Link
-            </button>
+
+            <div className="p-6 text-center space-y-4">
+              <div ref={qrCardRef} className="inline-block p-4 rounded-2xl bg-white shadow-inner border border-zinc-200">
+                <QRCodeSVG value={profileShareUrl} size={184} fgColor="#18181B" />
+              </div>
+              <p className="text-[11px] text-zinc-500">
+                Scan with any camera or share your NEXORA link to connect instantly.
+              </p>
+              <div className="grid grid-cols-3 gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    navigator.clipboard?.writeText(profileShareUrl).catch(() => {});
+                    showToast('Profile link copied.', 'success');
+                  }}
+                  className="py-2.5 px-2 rounded-xl border border-zinc-200 dark:border-zinc-700 text-xs font-semibold hover:bg-zinc-50 dark:hover:bg-zinc-900"
+                >
+                  Copy Link
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (navigator.share) {
+                      navigator.share({
+                        title: `${profile.displayName} on NEXORA`,
+                        text: `Connect with @${profile.username} on NEXORA`,
+                        url: profileShareUrl,
+                      }).catch(() => {});
+                    } else {
+                      navigator.clipboard?.writeText(profileShareUrl).catch(() => {});
+                      showToast('Profile link copied to share.', 'success');
+                    }
+                  }}
+                  className="py-2.5 px-2 rounded-xl border border-zinc-200 dark:border-zinc-700 text-xs font-semibold inline-flex items-center justify-center gap-1 hover:bg-zinc-50 dark:hover:bg-zinc-900"
+                >
+                  <Share2 className="w-3.5 h-3.5" /> Share
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleDownloadQrPng()}
+                  className="py-2.5 px-2 rounded-xl nexora-gradient text-white text-xs font-semibold inline-flex items-center justify-center gap-1"
+                >
+                  <Download className="w-3.5 h-3.5" /> PNG
+                </button>
+              </div>
+            </div>
           </div>
         </div>
       )}
@@ -2205,6 +3044,35 @@ export function ProfileView({
               <button onClick={() => setReportOpen(false)} className="p-1.5 rounded-lg hover:bg-zinc-100 dark:hover:bg-zinc-800">
                 <X className="w-4 h-4" />
               </button>
+            </div>
+            <div>
+              <span className="text-[11px] font-semibold text-zinc-500 block mb-1.5">Category</span>
+              <div className="flex flex-wrap gap-1.5">
+                {(
+                  [
+                    ['harassment', 'Harassment'],
+                    ['spam', 'Spam'],
+                    ['hate_speech', 'Hate Speech'],
+                    ['scam', 'Scam / Impersonation'],
+                    ['violence', 'Violence'],
+                    ['misinformation', 'Misinformation'],
+                    ['other', 'Other'],
+                  ] as const
+                ).map(([cat, label]) => (
+                  <button
+                    key={cat}
+                    type="button"
+                    onClick={() => setReportCategory(cat)}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold cursor-pointer ${
+                      reportCategory === cat
+                        ? 'bg-red-600 text-white'
+                        : 'bg-zinc-100 dark:bg-zinc-900 text-zinc-600 dark:text-zinc-300'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
             </div>
             <p className="text-xs text-zinc-500">
               Reports are stored securely in Firestore for moderation review. Describe why you are reporting this account:
@@ -2235,6 +3103,7 @@ export function ProfileView({
                       reporterUid: myUid,
                       targetType: 'user',
                       targetId: profile.uid,
+                      category: reportCategory,
                       reason: reportReason.trim().slice(0, 400),
                       status: 'open',
                       createdAt: serverTimestamp(),

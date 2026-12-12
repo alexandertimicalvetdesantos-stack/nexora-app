@@ -472,7 +472,19 @@ export async function registerWebPushNotifications(): Promise<{
 }
 
 export async function subscribeForegroundFcmMessages(
-  onPayload: (payload: { title?: string; body?: string; conversationId?: string }) => void
+  onPayload: (payload: {
+    title?: string;
+    body?: string;
+    conversationId?: string;
+    category?: string;
+    kind?: string;
+    actorUid?: string;
+    actorName?: string;
+    actorPhoto?: string;
+    targetId?: string;
+    dedupeKey?: string;
+    actionUrl?: string;
+  }) => void
 ): Promise<() => void> {
   const supported = await isMessagingSupported().catch(() => false);
   if (!supported) return () => {};
@@ -483,6 +495,14 @@ export async function subscribeForegroundFcmMessages(
         title: payload.notification?.title || payload.data?.title,
         body: payload.notification?.body || payload.data?.body,
         conversationId: payload.data?.conversationId,
+        category: payload.data?.category,
+        kind: payload.data?.type,
+        actorUid: payload.data?.actorUid || payload.data?.senderUid,
+        actorName: payload.data?.actorName || payload.data?.senderName,
+        actorPhoto: payload.data?.actorPhoto || payload.data?.senderPhoto,
+        targetId: payload.data?.targetId,
+        dedupeKey: payload.data?.dedupeKey,
+        actionUrl: payload.data?.actionUrl,
       });
     });
   } catch {

@@ -1,6 +1,6 @@
 /* NEXORA PWA App-Shell Service Worker */
-const SHELL_CACHE = 'nexora-shell-v2';
-const RUNTIME_CACHE = 'nexora-runtime-v2';
+const SHELL_CACHE = 'nexora-shell-v3';
+const RUNTIME_CACHE = 'nexora-runtime-v3';
 const FONT_CACHE = 'nexora-fonts-v1';
 
 const APP_SHELL_URLS = [
@@ -46,7 +46,7 @@ function shouldBypass(url, request) {
     return false;
   }
 
-  // Bypass all other cross-origin requests (Firebase Auth, Firestore, ESPN, iTunes, Google Gemini, etc.)
+  // Bypass all other cross-origin requests (Firebase Auth, Firestore, ESPN, iTunes, OpenAI, etc.)
   return true;
 }
 
@@ -126,7 +126,7 @@ self.addEventListener('fetch', (event) => {
           const cached = await caches.match('/');
           if (cached) return cached;
           return new Response(
-            '<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>NEXORA — Offline</title><style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0B0D14;color:#f4f4f5;font-family:system-ui,sans-serif;text-align:center;padding:24px}h1{font-size:1.4rem;margin:0 0 8px}p{color:#a1a1aa;font-size:.95rem;margin:0}</style></head><body><div><h1>NEXORA is offline</h1><p>Reconnect to the internet to load your latest feed, messages, and Google Gemini.</p></div></body></html>',
+            '<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>NEXORA — Offline</title><style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0B0D14;color:#f4f4f5;font-family:system-ui,sans-serif;text-align:center;padding:24px}h1{font-size:1.4rem;margin:0 0 8px}p{color:#a1a1aa;font-size:.95rem;margin:0}</style></head><body><div><h1>NEXORA is offline</h1><p>Reconnect to the internet to load your latest feed, messages, and live notifications.</p></div></body></html>',
             { status: 503, headers: { 'Content-Type': 'text/html; charset=utf-8' } }
           );
         })
